@@ -1,0 +1,85 @@
+# План блока F — Матчмейкинг (утверждён владельцем 2026-12-05)
+
+> Статус: **утверждён, НЕ начат**. Стартовать в отдельном чате, на ветке `dev/block-f`.
+> Спецификация: `design.game/05_RATING_ELO_SYSTEM.md` §4 (строки ~165–227).
+> База: `dev/block-e` (PR #2 → develop на ревью; **ветку dev/block-e не трогать до мерджа**).
+> После мерджа PR #2 — база F становится `develop` (rebase/retarget).
+
+## Решения владельца (зафиксированы 2026-12-05)
+
+1. **Shortlist**: копим четвёрку; если первый в очереди ждёт > 60 с — стартуем с кем есть (минимум 2).
+2. **После подтверждения всех** (pre-match popup): игроки попадают **в лобби комнаты с авто-ready**
+   (привычный экран, матч стартует сразу; переиспользовать существующие пути addPlayer/setReady/maybeStart).
+3. Дефолты (владельцем не оспорены — считать утверждёнными):
+   - bo4 матчится **парами** (серия 1v1); heads_up — пары; shortlist — четвёрки (см. п.1).
+   - Targeting комнаты = предпочтение **первого в очереди** (§4.3: «применяется режим хоста комнаты»).
+   - Точный `estimated_wait` в v1 **не считаем**: показываем «ищем…» + таймер ожидания.
+   - В очередь пускаем только клиентов с `profileId` (клиент всегда его генерит, блок E1).
+
+## Этапы (порядок фиксирован, коммит + гейты на каждом)
+
+### F1 — Ядро очереди (backend, чистая логика) — ~400 строк + ~15 тестов
+- `shared/src/net/protocol.ts`: `ClientMsgType.QueueJoin='queue_join'` `{league, targeting?}`,
+  `QueueLeave='queue_leave'`, `QueueConfirm='queue_confirm'`, `QueueDecline='queue_decline'`;
+  `ServerMsgType.QueueStatus='queue_status'` `{state:'queued'|'found', waitedSec}`,
+  `MatchFound='match_found'` `{matchId, league, players:[{name, mmr}], confirmSec}`.
+  Паттерн: ручные payload-типы + валидация в switch (как существующие сообщения); новый MpErrorCode не нужен.
+- `backend/src/config/mpConfig.ts`: `queueScanMs=2000`, `queueBaseTolerance=200`,
+  `queueWideTolerance=400`, `queueWideAfterMs=30_000`, `queueOpenAfterMs=60_000`,
+  `matchConfirmSec=10` (+ env-оверрайды через `num(...)`, как все поля).
+- `backend/src/services/matchmaker.ts` (новый): очередь на лигу; тикер-скан; допуск по §4.1:
+  - база: `|ΔMMR| < 200 + (RD_A+RD_B)/2 × 0.5`;
+  - > 30 с: `|ΔMMR| < 400 + (RD_A+RD_B) × 0.5`;
+  - > 60 с: без ограничений.
+  Изоляция режимов (§4.3): очереди heads_up / shortlist / bo4 не смешиваются.
+  injected `now` (как RoomServer) — юнит-тесты без реальных таймеров.
+  MMR/RD брать из ProfileService.getProfile (ensureProfile при постановке в очередь).
+
+### F2 — Интеграция с комнатами — ~300 строк + ~10 тестов
+- Матч найден → `match_found` всем участникам; все confirmed → сервер создаёт комнату
+  (league из очереди), сажает всех через `addPlayer(room, ws, name, host, client, profileId)`,
+  авто-ready каждому, `maybeStart` → игра. Первый севший = host (его targeting — режим комнаты).
+- Отказ/таймаут одного → остальные **возвращаются в очередь** (joined_at сохраняется),
+  отказавший выходит из очереди.
+- Дисконнект из очереди → удаление; из комнаты → существующий grace/forfeit (не трогать).
+- Рейтинги E5 работают автоматически (обычная комната → matchOver → rateMatch).
+
+### F3 — Фронтенд — ~350 строк + ~8 тестов
+- `multiplayerStore.ts`: refs `queueState`/`matchFound`, обработчики в `handleServerMessage`
+  (тестовый шов `__handleServerMessage` уже есть), actions `joinQueue/leaveQueue/confirmMatch/declineMatch`,
+  `fetchProfile` уже есть — MMR для бейджа не дублировать.
+- `LobbyView.vue`: кнопка «🎯 Найти матч» на каждой лиге; статус очереди («ищем… Ns», отмена);
+  pre-match popup по §4.2: карточки игроков с MMR, обратный отсчёт confirmSec, [Готов]/[Отменить].
+  testids: `lobby-quick-match`, `queue-status`, `queue-cancel`, `match-found`, `match-confirm`, `match-decline`.
+- После confirm → сервер сажает в комнату → обычный поток RoomCreated/RoomSnapshot → view комнаты.
+
+### F4 — E2E + доки — ~150 строк
+- E2E (tests/e2e/): два браузера → очередь heads_up → match_found → оба confirmed → game_start
+  у обоих. Сервер E2E сам поднимается конфигом (порты 3000/3001).
+- Доки: 05_RATING §4 — статус реализации (как §8 в E5); README.md — устаревшие статусы
+  («блок E ⏳ не реализован» → реализован в PR #2) + строка про блок F.
+
+## Рекон-якоря (проверено на dev/block-e, 2026-12-05)
+
+- `backend/src/servers/roomServer.ts`: dispatch `case ClientMsgType.*` ~277–289;
+  `createRoom` ~297 (payload: name/maxPlayers/roomName/league/targeting/password/profileId;
+  defaultMax: shortlist/bo4=4, иначе 2); `addPlayer` ~1669 (slot: id/name/playerIndex/token/ws/ready/host/profileId);
+  `maybeStart` (bo4-ветка ставит seriesStartAt; force-параметр); `listRooms` ~226.
+- `shared/src/net/protocol.ts`: `ClientMsgType` ~24, `ServerMsgType` ~241, `MpErrorCode` ~589.
+- `backend/src/services/profileService.ts`: `getProfile/ensureProfile/applyMatchResults/getTopPlayers`.
+- `backend/jest.config.js`: `@neon-tetris/shared` → `<rootDir>/../shared/src/index.ts` (ИСХОДНИК, не dist).
+- Фронт: Vite-прокси /api→3000, /ws→ws://localhost:3000; store-швы `__handleServerMessage`, `myId`.
+
+## Регламент (напоминание)
+
+- Ветки: работа только на `dev/*`, линейная история (без merge-коммитов); коммиты `type(scope): описание` на русском.
+- Windows: только `npm.cmd`/`npx.cmd` (pwsh-shims заблокированы execution policy).
+- После правок `shared`: `npm.cmd run build:shared` перед backend typecheck/E2E.
+- Гейты и текущий baseline (dev/block-e, 2026-12-05):
+  - backend: `node node_modules\jest\bin\jest.js --config backend\jest.config.js --runInBand` — **193**;
+  - frontend: из frontend `node ..\node_modules\jest\bin\jest.js --runInBand` — **301**;
+  - типы: `npx.cmd tsc --noEmit -p backend\tsconfig.json`, `npx.cmd vue-tsc --noEmit -p frontend\tsconfig.json`;
+  - сборка: `npm.cmd run build`;
+  - E2E: `npx.cmd playwright test --config tests\playwright.config.ts` — **65** (серверы поднимает сам).
+- Single-agent rule (AGENTS.md): без subagent/workflow-делегирования.
+- PR-стратегия: один PR за блок; создаёт агент, ревью и мердж — владелец. PR #2 (блок E) открыт.
