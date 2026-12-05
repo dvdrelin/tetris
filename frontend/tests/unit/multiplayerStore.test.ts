@@ -2,7 +2,7 @@
 // token hygiene) tested against a fake WebSocket and the real protocol messages.
 import { setActivePinia, createPinia } from 'pinia'
 import {
-  ServerMsgType, ClientMsgType, MpErrorCode, RoomSnapshot, CommandType,
+  ServerMsgType, ClientMsgType, MpErrorCode, RoomSnapshot, CommandType, GAME_CONFIG,
 } from '@neon-tetris/shared'
 import { useMultiplayerStore } from '../../src/stores/multiplayerStore'
 
@@ -838,5 +838,92 @@ describe('block E3: bo4 rounds and series', () => {
     expect(store.matchOverInfo?.reason).toBe('points')
     expect(store.matchOverInfo?.winnerId).toBe('p1')
     expect(store.matchOverInfo?.results[0].wins).toBe(3)
+  })
+})
+
+// ===== Block E4: spectator mode (design.game/04_SPECTATOR_MODE.md) =====
+
+/** A 10×20 grid of empty cells, with two coloured cells on the bottom row (a seeded stack). */
+function seededBoard(): number[][] {
+  const grid = Array.from({ length: GAME_CONFIG.boardHeight }, () =>
+    Array.from({ length: GAME_CONFIG.boardWidth }, () => 0),
+  )
+  grid[GAME_CONFIG.boardHeight - 1][0] = 1
+  grid[GAME_CONFIG.boardHeight - 1][1] = 2
+  return grid
+}
+
+describe('block E4: spectator mode', () => {
+  test('spectateRoom sends the wire message with the normalized code and the name', () => {
+    const store = setupStore()
+    store.spectateRoom('ab-12', 'Зритель')
+    const msg = ws().lastSent()
+    expect(msg.type).toBe(ClientMsgType.SpectateRoom)
+    expect(msg.payload.code).toBe('AB12')
+    expect(msg.payload.name).toBe('Зритель')
+    expect(msg.payload.client).toEqual({ app: 'dev' })
+    // A spectator holds no seat: nothing changes locally until the server's welcome arrives.
+    expect(store.spectatorMode).toBe(false)
+    expect(store.room).toBeNull()
+  })
+
+  test('the welcome flips spectator mode, seeds the room and the live boards', () => {
+    const store = setupStore()
+    ws().feed({
+      type: ServerMsgType.SpectatorWelcome,
+      payload: {
+        room: roomSnapshot({ phase: 'playing' }),
+        match: { startTime: Date.now() + 5000, timeLimitSec: 180, league: 'heads_up' },
+        boards: [
+          { playerId: 'p1', board: seededBoard(), linesCleared: 3, eliminated: false },
+          { playerId: 'p2', board: seededBoard(), linesCleared: 0, eliminated: true },
+        ],
+        series: null,
+      },
+    })
+    expect(store.spectatorMode).toBe(true)
+    expect(store.room?.code).toBe('AB12')
+    expect(store.myId).toBeNull() // a spectator is not a seat
+    expect(store.match?.playerIndex).toBe(-1)
+    // Both boards are seeded from the server state (the spectator watches everyone, mid-match or not).
+    expect(store.shadows['p1']).toBeTruthy()
+    expect(store.shadows['p1'].linesCleared).toBe(3)
+    expect(store.shadows['p1'].board.flat().some((v) => v !== 0)).toBe(true)
+    expect(store.shadows['p2']).toBeTruthy()
+  })
+
+  test('a spectator game_start feeds the clock but never spins up a local engine', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.SpectatorWelcome, payload: { room: roomSnapshot(), match: null, boards: [], series: null } })
+    expect(store.spectatorMode).toBe(true)
+    ws().feed({
+      type: ServerMsgType.GameStart,
+      payload: { seed: 5, startTime: Date.now() + 50, playerIndex: -1, league: 'heads_up', timeLimitSec: 180 },
+    })
+    expect(store.match?.seed).toBe(5)
+    // No local engine: the spectator's own game state stays idle (it never plays).
+    expect(store.mpGameState.isRunning).toBe(false)
+    expect(store.mpGameState.isGameOver).toBe(false)
+  })
+
+  test('relayed locks build shadow boards for every seat (a spectator has no "own" board)', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.SpectatorWelcome, payload: { room: roomSnapshot(), match: null, boards: [], series: null } })
+    ws().feed({
+      type: ServerMsgType.PieceLockedRelay,
+      payload: { playerId: 'p1', lock: { globalStep: 1, pieceType: 'O', x: 0, y: 18, rotation: 0, linesCleared: 0 } },
+    })
+    expect(store.shadows['p1']).toBeTruthy()
+    expect(store.shadows['p1'].board.flat().some((v) => v !== 0)).toBe(true)
+  })
+
+  test('leaving clears spectator mode and the room', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.SpectatorWelcome, payload: { room: roomSnapshot(), match: null, boards: [], series: null } })
+    expect(store.spectatorMode).toBe(true)
+    store.leaveRoom()
+    expect(store.spectatorMode).toBe(false)
+    expect(store.room).toBeNull()
+    expect(ws().lastSent().type).toBe(ClientMsgType.LeaveRoom)
   })
 })

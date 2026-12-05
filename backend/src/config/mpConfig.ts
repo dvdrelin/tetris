@@ -48,6 +48,11 @@ export const MP_CONFIG = Object.freeze({
   bo4RoundTimeLimitSec: num('MP_BO4_ROUND_TIME_LIMIT_SEC', 90),
   bo4BreakMs: num('MP_BO4_BREAK_MS', 5_000),
   /**
+   * Block E4 (04_SPECTATOR_MODE.md §4): how many spectators may watch one room at once. A cap keeps
+   * a single popular room from turning into a connection DoS; 0 disables spectating.
+   */
+  spectatorCap: num('MP_SPECTATOR_CAP', 20),
+  /**
    * Block E (GDD §3.3): once a room is full and somebody refuses to ready up, the host may force
    * the start after this long. 0 disables the force-start path.
    */

@@ -34,6 +34,8 @@ export enum ClientMsgType {
   ConnTest = 'conn_test',   // room-side link probe: the server acks each frame, client counts losses
   /** Block E: host starts anyway after the ready-check timeout (GDD §3.3). */
   ForceStart = 'force_start',
+  /** Block E4: watch a room without taking a seat (04_SPECTATOR_MODE.md). Read-only. */
+  SpectateRoom = 'spectate_room',
 }
 
 /**
@@ -78,6 +80,20 @@ export interface RejoinRoomPayload {
   code: string;
   /** Rejoin token issued on the original join (block C stores it for reconnects). */
   token: string;
+  client?: ClientInfoPayload;
+}
+
+/**
+ * Block E4 (04_SPECTATOR_MODE.md): watch a room without a seat. The server admits the connection
+ * as a spectator (capped per room, password-gated like players) and streams the same relay events
+ * players get — but the spectator can send no gameplay and no chat.
+ */
+export interface SpectateRoomPayload {
+  code: string;
+  /** Display name for the spectator (logged only; spectators hold no seat). */
+  name?: string;
+  /** Required only when the room was created with a password. */
+  password?: string;
   client?: ClientInfoPayload;
 }
 
@@ -216,7 +232,8 @@ export type ClientMessage =
   | { type: ClientMsgType.PieceLock; payload: PieceLockPayload }
   | { type: ClientMsgType.Ping; payload?: PingPayload }
   | { type: ClientMsgType.ConnTest; payload: ConnTestPayload }
-  | { type: ClientMsgType.ForceStart; payload?: Record<string, never> };
+  | { type: ClientMsgType.ForceStart; payload?: Record<string, never> }
+  | { type: ClientMsgType.SpectateRoom; payload: SpectateRoomPayload };
 
 // ===== Server → Client =====
 
@@ -240,6 +257,8 @@ export enum ServerMsgType {
   BreakStart = 'break_start',
   ResyncRequest = 'resync_request', // your step counter is ahead: retransmit the missing piece_locks
   MatchOver = 'match_over',
+  /** Block E4: one-shot state for a spectator that just joined — room, live boards, match clock. */
+  SpectatorWelcome = 'spectator_welcome',
   Pong = 'pong',
   ConnTestAck = 'conn_test_ack', // one ack per probe frame, with the server's counters for this socket
   Error = 'error',
@@ -286,6 +305,8 @@ export interface RoomSnapshot {
    * Absent for single-round leagues and before the first round.
    */
   series?: RoomSeriesState;
+  /** Block E4: how many spectators are watching this room right now (capped per room). */
+  spectators?: number;
 }
 
 /** Block E3 (bo4): the series scoreboard carried on the room snapshot. */
@@ -302,6 +323,37 @@ export interface RoomSeriesState {
   maxRounds: number;
 }
 
+/** Block E4: one player's current board, so a joining spectator sees the live stack (not an empty one). */
+export interface SpectatorBoardState {
+  playerId: string;
+  /** Cell colour values, row-major (`0` = empty); the same shape the shadow boards render. */
+  board: number[][];
+  linesCleared: number;
+  eliminated: boolean;
+}
+
+/** The live clock of the running match, minus the seed — a spectator renders from board state. */
+export interface SpectatorMatchInfo {
+  startTime: number;
+  timeLimitSec: number;
+  league: LeagueType;
+  /** bo4 only: which round of the series is running. */
+  round?: number;
+}
+
+/**
+ * Block E4 (04_SPECTATOR_MODE.md): everything a spectator needs the moment it joins — the room
+ * snapshot (roster, phase, chat history), the running match clock (if any), every player's current
+ * board, and the bo4 series score. After this the server streams the same relay events players get.
+ */
+export interface SpectatorWelcomePayload {
+  room: RoomSnapshot;
+  /** Null while the room sits in the lobby or after the match is over. */
+  match: SpectatorMatchInfo | null;
+  boards: SpectatorBoardState[];
+  series?: RoomSeriesState | null;
+}
+
 /** One row of the public lobby list (GET /api/mp/rooms). No passwords, no player ids. */
 export interface RoomListItem {
   code: string;
@@ -313,6 +365,8 @@ export interface RoomListItem {
   maxPlayers: number;
   phase: RoomPhase;
   hostName: string;
+  /** Block E4: current spectator count (shown as «👁 N» on the lobby card). */
+  spectators?: number;
 }
 
 export interface RoomCreatedPayload {
@@ -563,6 +617,7 @@ export type ServerMessage =
   | { type: ServerMsgType.BreakStart; payload: BreakStartPayload }
   | { type: ServerMsgType.ResyncRequest; payload: ResyncRequestPayload }
   | { type: ServerMsgType.MatchOver; payload: MatchOverPayload }
+  | { type: ServerMsgType.SpectatorWelcome; payload: SpectatorWelcomePayload }
   | { type: ServerMsgType.Pong; payload: PongPayload }
   | { type: ServerMsgType.ConnTestAck; payload: ConnTestAckPayload }
   | { type: ServerMsgType.Error; payload: MpErrorPayload };

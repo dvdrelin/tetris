@@ -360,6 +360,23 @@ export class MatchState {
     return Buffer.from(bytes).toString('base64')
   }
 
+  /**
+   * Block E4 (spectator): the board as colour values, row-major — the same shape the frontend's
+   * shadow boards render. Unlike `boardSnapshot` (1 bit per cell, digest-only) this keeps the colour,
+   * so a spectator joining mid-match sees the real stack instead of an empty or monochrome board.
+   */
+  boardGrid(playerId: string): number[][] {
+    const sp = this.sims.get(playerId)
+    if (!sp) return []
+    const grid: number[][] = []
+    for (let y = 0; y < BOARD_H; y++) {
+      const row: number[] = []
+      for (let x = 0; x < BOARD_W; x++) row.push(sp.board.getCell(x, y).value)
+      grid.push(row)
+    }
+    return grid
+  }
+
   certifiedLines(playerId: string): number | null {
     return this.sims.get(playerId)?.linesCleared ?? null
   }

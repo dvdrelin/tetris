@@ -165,6 +165,12 @@ export const useMultiplayerStore = defineStore('multiplayer', () => {
   const roundOverInfo = ref<RoundOverPayload | null>(null)
   /** Block E3 (bo4): the active between-rounds break — `nextRoundAt` drives the countdown. */
   const breakInfo = ref<BreakStartPayload | null>(null)
+  /**
+   * Block E4 (04_SPECTATOR_MODE.md): this connection is a spectator — it holds no seat, sends no
+   * gameplay/chat, and renders every player's board read-only. Set when `spectate_room` is accepted
+   * (the server's `spectator_welcome` confirms it) and cleared on leave/disconnect.
+   */
+  const spectatorMode = ref(false)
   /** Code of a room we were dropped from (stale/rotated ticket) — the join form names it. */
   const lostRoomCode = ref<string | null>(null)
   /** Result of the last room-side link test («Тест связи»), null until one has run. */
@@ -349,7 +355,10 @@ let rejectedSteps = new Set<number>()
         lastPhrase.value = msg.payload
         break
       case ServerMsgType.GameStart:
-        beginMatch(msg.payload)
+        // Block E4: a spectator gets the same clock/round message but never spins up a local engine —
+        // it renders from the relay stream, so the match info only feeds the countdown/round display.
+        if (spectatorMode.value) spectatorGameStart(msg.payload)
+        else beginMatch(msg.payload)
         break
       case ServerMsgType.PieceLockedRelay:
         applyShadow(msg.payload)
@@ -415,6 +424,26 @@ let rejectedSteps = new Set<number>()
         stopEngine()
         clearKey(MATCH_KEY)
         break
+      case ServerMsgType.SpectatorWelcome: {
+        // Block E4: the server admitted us as a spectator. Seed the room, the live boards (a
+        // mid-match joiner sees the real stacks, not empty ones) and the match clock, then let the
+        // relay stream take over. No engine, no seat, no token.
+        spectatorMode.value = true
+        room.value = msg.payload.room
+        matchOverInfo.value = null
+        breakInfo.value = null
+        roundOverInfo.value = null
+        dropNotice.value = null
+        shadows.value = {}
+        shadowBoards.clear()
+        for (const b of msg.payload.boards) seedShadowBoard(b.playerId, b.board, b.linesCleared)
+        seriesState.value = msg.payload.series ?? msg.payload.room.series ?? null
+        const m = msg.payload.match
+        match.value = m
+          ? { seed: 0, startTime: m.startTime, playerIndex: -1, league: m.league, timeLimitSec: m.timeLimitSec, round: m.round }
+          : null
+        break
+      }
       case ServerMsgType.Pong:
         if (typeof msg.payload.serverTs === 'number') clockOffset = msg.payload.serverTs - Date.now()
         if (pingSentAt) appRttMs = Date.now() - pingSentAt
@@ -564,6 +593,25 @@ let rejectedSteps = new Set<number>()
     })
   }
 
+  /**
+   * Block E4 (04_SPECTATOR_MODE.md): watch a room without taking a seat. The server replies with a
+   * `spectator_welcome` (room state + live boards + clock) and then streams the relay events; until
+   * then nothing changes locally, so the lobby stays put until the welcome flips `spectatorMode`.
+   */
+  function spectateRoom(code: string, name: string, password?: string): void {
+    const c = normalizeRoomCode(code)
+    if (!c) return
+    send({
+      type: ClientMsgType.SpectateRoom,
+      payload: {
+        code: c,
+        name,
+        client: clientInfo(),
+        ...(password ? { password } : {}),
+      },
+    })
+  }
+
   function setReady(ready: boolean): void {
     send({ type: ClientMsgType.SetReady, payload: { ready } })
   }
@@ -625,6 +673,9 @@ let rejectedSteps = new Set<number>()
     clearKey(MATCH_KEY)
     room.value = null
     myId.value = null
+    // Block E4: a spectator leaving drops the watch mode too (the server removes the socket from
+    // the room's watcher set on LeaveRoom / close).
+    spectatorMode.value = false
     matchOverInfo.value = null
     // Block E3 (bo4): drop the series scoreboard/flash/break so the next room starts clean.
     seriesState.value = null
@@ -887,6 +938,57 @@ let rejectedSteps = new Set<number>()
     return CELL_COLORS[value] ?? CELL_COLORS[0]
   }
 
+  /**
+   * Block E4: seed one player's shadow board from the server's authoritative board state (the
+   * `spectator_welcome` boards). A spectator joining mid-match would otherwise watch an empty glass
+   * fill up from now on; this puts the real stack in place, and the relay stream keeps it current.
+   */
+  function seedShadowBoard(playerId: string, grid: number[][], linesCleared: number): void {
+    if (!playerId || !Array.isArray(grid)) return
+    let mgr = shadowBoards.get(playerId)
+    if (!mgr) {
+      mgr = new BoardManager(BOARD_WIDTH, BOARD_HEIGHT)
+      shadowBoards.set(playerId, mgr)
+    }
+    mgr.reset()
+    for (let y = 0; y < grid.length; y++) {
+      const row = grid[y]
+      if (!Array.isArray(row)) continue
+      for (let x = 0; x < row.length; x++) {
+        const v = row[x]
+        if (v) mgr.setCell(x, y, v, true)
+      }
+    }
+    shadows.value = {
+      ...shadows.value,
+      [playerId]: {
+        board: mgr.getSnapshot(),
+        nextType: null,
+        linesCleared,
+        locks: 0,
+        stale: false,
+      },
+    }
+  }
+
+  /**
+   * Block E4: a spectator's `game_start`. No engine is spun up (the spectator never plays) — the
+   * payload only feeds the countdown/round display. A fresh round begins with empty boards, which
+   * the relay stream refills, so the shadow boards are cleared here (correct for round transitions;
+   * a no-op when the welcome already seeded nothing, e.g. joining in the lobby).
+   */
+  function spectatorGameStart(p: GameStartPayload): void {
+    matchOverInfo.value = null
+    match.value = p
+    shadows.value = {}
+    shadowBoards.clear()
+    breakInfo.value = null
+    roundOverInfo.value = null
+    if (p.round != null && seriesState.value) {
+      seriesState.value = { ...seriesState.value, round: p.round }
+    }
+  }
+
   // A toast helper: views read these refs and clear them once displayed.
   function clearNotice(): void {
     lastError.value = null
@@ -900,7 +1002,8 @@ let rejectedSteps = new Set<number>()
     seriesState, roundOverInfo, breakInfo,
     roomList, lobbyError, loadRooms, startLobbyPolling, stopLobbyPolling,
     me, inMatch, serverNow,
-    ensureConnected, createRoom, joinRoom, setReady, forceStart, sendChat, sendFastPhrase, lastPhrase, surrender, leaveRoom, disconnect,
+    spectatorMode,
+    ensureConnected, createRoom, joinRoom, spectateRoom, setReady, forceStart, sendChat, sendFastPhrase, lastPhrase, surrender, leaveRoom, disconnect,
     mpHandleCommand, mpTick, clearNotice, cellColor,
     // test seam: feeds one raw server frame through the real message handler
     __handleServerMessage: handleServerMessage,

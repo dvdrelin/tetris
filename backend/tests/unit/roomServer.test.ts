@@ -850,3 +850,123 @@ describe('garbage counter, verdict visibility and drop notices (the 5.1 bug repo
     expect(second.guest.lastOf(ServerMsgType.MatchOver).payload.detail).toBe('reload')
   })
 })
+
+// ===== Block E4: spectators (design.game/04_SPECTATOR_MODE.md) =====
+
+function spectateRoom(server: RoomServer, code: string, name = 'Watcher', password?: string): FakeSocket {
+  const ws = connect(server)
+  ws.emitMessage({ type: ClientMsgType.SpectateRoom, payload: { code, name, ...(password ? { password } : {}) } })
+  return ws
+}
+
+describe('block E4: spectators', () => {
+  test('a spectator joins without a seat and gets a welcome carrying the room state', () => {
+    const server = newServer()
+    const host = createRoom(server)
+    const spec = spectateRoom(server, host.code)
+    const welcome = spec.lastOf(ServerMsgType.SpectatorWelcome)
+    expect(welcome).toBeTruthy()
+    expect(welcome.payload.room.code).toBe(host.code)
+    expect(welcome.payload.room.players).toHaveLength(1) // the spectator is NOT a player
+    expect(welcome.payload.match).toBeNull() // lobby: no running match yet
+    expect(welcome.payload.boards).toHaveLength(1)
+    // The players' snapshots carry the watcher count.
+    expect(host.ws.lastOf(ServerMsgType.RoomSnapshot).payload.room.spectators).toBe(1)
+  })
+
+  test('a spectator watches the relay stream and is told game_start with playerIndex -1', () => {
+    const server = newServer()
+    const host = createRoom(server)
+    const guest = joinRoom(server, host.code)
+    const spec = spectateRoom(server, host.code)
+    guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    host.ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    // The spectator learns the match started (for the clock) but holds no seat.
+    const gs = spec.lastOf(ServerMsgType.GameStart)
+    expect(gs).toBeTruthy()
+    expect(gs.payload.playerIndex).toBe(-1)
+    // A verified lock is relayed to the spectator too (read-only shadow boards).
+    guest.emitMessage({ type: ClientMsgType.PieceLock, payload: honestFirstLock(seedOf(host)) })
+    expect(spec.of(ServerMsgType.PieceLockedRelay)).toHaveLength(1)
+  })
+
+  test('a spectator joining mid-match sees the live boards, not empty ones', () => {
+    const server = newServer()
+    const host = createRoom(server)
+    const guest = joinRoom(server, host.code)
+    guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    host.ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    const guestId = guest.lastOf(ServerMsgType.RoomCreated).payload.playerId
+    guest.emitMessage({ type: ClientMsgType.PieceLock, payload: honestFirstLock(seedOf(host)) })
+    // A late spectator gets the authoritative board state (the locked cells are there).
+    const spec = spectateRoom(server, host.code)
+    const welcome = spec.lastOf(ServerMsgType.SpectatorWelcome)
+    expect(welcome.payload.match).not.toBeNull()
+    const guestBoard = welcome.payload.boards.find((b: { playerId: string }) => b.playerId === guestId)
+    expect(guestBoard).toBeTruthy()
+    expect(guestBoard.board.flat().filter((v: number) => v !== 0).length).toBeGreaterThan(0)
+  })
+
+  test('spectators are capped per room (DoS guard)', () => {
+    const server = newServer()
+    const host = createRoom(server)
+    for (let i = 0; i < MP_CONFIG.spectatorCap; i++) spectateRoom(server, host.code, `W${i}`)
+    const extra = spectateRoom(server, host.code, 'Overflow')
+    expect(extra.lastOf(ServerMsgType.Error).payload.code).toBe(MpErrorCode.RoomFull)
+    expect(extra.of(ServerMsgType.SpectatorWelcome)).toHaveLength(0)
+  })
+
+  test('a locked room admits a spectator only with the right password', () => {
+    const server = newServer()
+    const hostWs = connect(server)
+    hostWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', password: '1234' } })
+    const code = hostWs.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const noPass = spectateRoom(server, code)
+    expect(noPass.lastOf(ServerMsgType.Error).payload.code).toBe(MpErrorCode.RoomLocked)
+    expect(noPass.of(ServerMsgType.SpectatorWelcome)).toHaveLength(0)
+    const withPass = spectateRoom(server, code, 'Watcher', '1234')
+    expect(withPass.of(ServerMsgType.SpectatorWelcome)).toHaveLength(1)
+  })
+
+  test('a spectator is read-only: chat and piece_lock never reach the room', () => {
+    const server = newServer()
+    const host = createRoom(server)
+    const guest = joinRoom(server, host.code)
+    const spec = spectateRoom(server, host.code)
+    guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    host.ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    spec.emitMessage({ type: ClientMsgType.Chat, payload: { text: 'gg' } })
+    expect(host.ws.lastOf(ServerMsgType.RoomSnapshot).payload.room.chat).toHaveLength(0)
+    const relaysBefore = host.ws.of(ServerMsgType.PieceLockedRelay).length
+    spec.emitMessage({ type: ClientMsgType.PieceLock, payload: honestFirstLock(seedOf(host)) })
+    expect(host.ws.of(ServerMsgType.PieceLockedRelay).length).toBe(relaysBefore)
+  })
+
+  test('a spectator leaving or dropping decrements the watcher count', () => {
+    const server = newServer()
+    const host = createRoom(server)
+    const spec = spectateRoom(server, host.code)
+    expect(host.ws.lastOf(ServerMsgType.RoomSnapshot).payload.room.spectators).toBe(1)
+    spec.emitMessage({ type: ClientMsgType.LeaveRoom })
+    expect(host.ws.lastOf(ServerMsgType.RoomSnapshot).payload.room.spectators).toBe(0)
+    const spec2 = spectateRoom(server, host.code)
+    expect(host.ws.lastOf(ServerMsgType.RoomSnapshot).payload.room.spectators).toBe(1)
+    spec2.emit('close')
+    expect(host.ws.lastOf(ServerMsgType.RoomSnapshot).payload.room.spectators).toBe(0)
+  })
+
+  test('a spectator sees the verdict but does not affect it', () => {
+    const server = newServer()
+    const host = createRoom(server)
+    const guest = joinRoom(server, host.code)
+    const spec = spectateRoom(server, host.code)
+    guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    host.ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    guest.emitMessage({ type: ClientMsgType.Surrender })
+    const over = host.ws.lastOf(ServerMsgType.MatchOver)
+    expect(over.payload.winnerId).toBe(host.snapshot.players[0].id)
+    // The spectator receives the same MatchOver (read-only) and the clock stops.
+    expect(spec.lastOf(ServerMsgType.MatchOver)).toBeTruthy()
+    expect(host.ws.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('over')
+  })
+})

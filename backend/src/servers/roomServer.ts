@@ -22,6 +22,7 @@ import {
   ClientInfoPayload, PieceTrace, ClientDiagPayload, PIECE_SHAPES, GAME_CONFIG,
   normalizeRoomCode, normalizePlayerName,
   LeagueType, TargetingMode, RoomListItem, EliminationReason, RoundOverReason, RoomSeriesState,
+  SpectatorWelcomePayload, SpectatorBoardState,
 } from '@neon-tetris/shared'
 import { RateLimiter } from '../middleware/rate-limit'
 import { MP_CONFIG } from '../config/mpConfig'
@@ -101,6 +102,17 @@ interface Room {
   betweenRounds: boolean
   /** Block E3 (bo4): timer that starts the next round once the break elapses. */
   breakTimer: ReturnType<typeof setTimeout> | null
+  /**
+   * Block E4 (04_SPECTATOR_MODE.md): sockets watching this room without a seat. Capped per room
+   * (`MP_CONFIG.spectatorCap`); they receive the relay stream read-only and send no gameplay/chat.
+   */
+  spectators: Set<ClientSocket>
+  /**
+   * Block E4: the running match's start clock + time limit, so a spectator joining mid-match can
+   * show the same countdown the players see. Null while the room is not mid-match.
+   */
+  matchStartAt: number | null
+  matchLimitSec: number | null
 }
 
 export interface RoomServerOptions {
@@ -120,6 +132,8 @@ export interface RoomServerOptions {
 export class RoomServer {
   private rooms = new Map<string, Room>()
   private socketToPlayer = new Map<ClientSocket, { code: string; playerId: string }>()
+  /** Block E4: spectator socket → room code. Spectators hold no seat, so they live apart from players. */
+  private spectatorSockets = new Map<ClientSocket, string>()
   /**
    * Application frames in/out per socket since it connected (with byte totals). Read back in
    * `conn_test_ack` so a player can see what their link actually delivered — the same counters the
@@ -207,6 +221,7 @@ export class RoomServer {
       maxPlayers: r.maxPlayers,
       phase: r.phase,
       hostName: r.players.find((p) => p.host)?.name ?? r.players[0]?.name ?? '',
+      spectators: r.spectators.size,
     }))
   }
 
@@ -255,6 +270,7 @@ export class RoomServer {
       case ClientMsgType.Ping: this.pong(ws, msg.payload?.clientTs); break
       case ClientMsgType.ConnTest: this.connTest(ws, msg.payload); break
       case ClientMsgType.ForceStart: this.forceStart(ws); break
+      case ClientMsgType.SpectateRoom: this.spectateRoom(ws, msg.payload); break
       default:
         this.violate(ws, { code: MpErrorCode.BadMessage, message: 'Unknown message type' })
     }
@@ -313,6 +329,9 @@ export class RoomServer {
       seriesLines: new Map(),
       betweenRounds: false,
       breakTimer: null,
+      spectators: new Set(),
+      matchStartAt: null,
+      matchLimitSec: null,
     }
     const slot = this.addPlayer(room, ws, name, true, this.clientStamp(payload?.client), sanitizeProfileId(payload?.profileId))
     this.rooms.set(code, room)
@@ -365,6 +384,85 @@ export class RoomServer {
     // Block E (GDD §3.3): a full room whose someone-hasn't-readied state outlives the window
     // unlocks the host's «Старт в любом случае».
     this.updateReadyCheck(room)
+  }
+
+  /**
+   * Block E4 (04_SPECTATOR_MODE.md): watch a room without taking a seat. Spectators pass the same
+   * password gate as players, hold no slot, send no gameplay and no chat, and the room caps how many
+   * may watch at once (a DoS guard). They receive the relay stream read-only via `broadcast`.
+   */
+  private spectateRoom(
+    ws: ClientSocket,
+    payload: { code?: string; name?: string; password?: string; client?: ClientInfoPayload } | undefined,
+  ): void {
+    if (this.findPlayer(ws)) {
+      this.sendError(ws, MpErrorCode.BadPhase, 'Leave the current room first')
+      return
+    }
+    if (this.spectatorSockets.has(ws)) {
+      this.sendError(ws, MpErrorCode.BadPhase, 'Already spectating a room')
+      return
+    }
+    const code = normalizeRoomCode(payload?.code)
+    const room = code ? this.rooms.get(code) : undefined
+    if (!room) {
+      this.sendError(ws, MpErrorCode.RoomNotFound, 'No room with this code')
+      return
+    }
+    // The password gate is the same as joining: a locked room admits only the right password, and
+    // the password itself never travels back to the client (the list only says `locked`).
+    if (room.password && room.password !== payload?.password) {
+      this.sendError(ws, MpErrorCode.RoomLocked, 'Комната защищена паролем')
+      return
+    }
+    if (room.spectators.size >= MP_CONFIG.spectatorCap) {
+      this.sendError(ws, MpErrorCode.RoomFull, 'В комнате нет свободных мест для зрителей')
+      return
+    }
+    room.spectators.add(ws)
+    this.spectatorSockets.set(ws, room.code)
+    this.matchLog.event(room.code, 'spectator_joined', undefined, {
+      name: normalizePlayerName(payload?.name),
+      spectators: room.spectators.size,
+    })
+    this.send(ws, { type: ServerMsgType.SpectatorWelcome, payload: this.spectatorWelcome(room) })
+    this.broadcastSnapshot(room) // the players' «👁 N» counter ticks up
+  }
+
+  /** Block E4: the one-shot state a joining spectator needs — room, live boards, match clock, series. */
+  private spectatorWelcome(room: Room): SpectatorWelcomePayload {
+    const state = this.matchStates.get(room.code)
+    // The seed is deliberately NOT here: a spectator renders from board state + the relay stream, so
+    // there is no piece sequence to spoof with (04_SPECTATOR_MODE.md §4 «Стрим-режим»). During a bo4
+    // break no round is running, so the clock is null (the boards stay frozen at the last round's end).
+    const match = room.phase === 'playing' && !room.betweenRounds && room.matchStartAt !== null && room.matchLimitSec !== null
+      ? {
+          startTime: room.matchStartAt,
+          timeLimitSec: room.matchLimitSec,
+          league: room.league,
+          ...(room.league === 'bo4' && room.round > 0 ? { round: room.round } : {}),
+        }
+      : null
+    const boards: SpectatorBoardState[] = room.players.map((p) => ({
+      playerId: p.id,
+      board: state?.boardGrid(p.id) ?? [],
+      linesCleared: state?.certifiedLines(p.id) ?? p.reportedLines,
+      eliminated: room.eliminated.has(p.id),
+    }))
+    return {
+      room: this.snapshot(room),
+      match,
+      boards,
+      series: room.league === 'bo4' && room.round > 0
+        ? {
+            round: room.round,
+            wins: this.seriesWinsMap(room),
+            lines: this.seriesLinesMap(room),
+            winsNeeded: MP_CONFIG.bo4WinsNeeded,
+            maxRounds: MP_CONFIG.bo4MaxRounds,
+          }
+        : null,
+    }
   }
 
   private rejoinRoom(ws: ClientSocket, payload: { code?: string; token?: string; client?: ClientInfoPayload } | undefined): void {
@@ -472,6 +570,19 @@ export class RoomServer {
   }
 
   private leaveRoom(ws: ClientSocket): void {
+    // Block E4: a spectator leaving is not a player action — just drop the watch connection (the
+    // room keeps running; the «👁 N» counter goes back down).
+    const specCode = this.spectatorSockets.get(ws)
+    if (specCode) {
+      this.spectatorSockets.delete(ws)
+      const room = this.rooms.get(specCode)
+      if (room) {
+        room.spectators.delete(ws)
+        this.matchLog.event(room.code, 'spectator_left', undefined, { spectators: room.spectators.size })
+        this.broadcastSnapshot(room)
+      }
+      return
+    }
     const ctx = this.requirePlayer(ws)
     if (!ctx) return
     const { room, slot } = ctx
@@ -887,10 +998,22 @@ export class RoomServer {
     }, limitSec * 1000)
     limitTimer.unref?.()
     this.timeLimitTimers.set(room.code, limitTimer)
+    // Block E4: remember the running match's clock so a spectator joining mid-match sees the same
+    // countdown (spectatorWelcome reads these).
+    room.matchStartAt = startTime
+    room.matchLimitSec = limitSec
     for (const p of room.players) {
       this.send(p.ws, {
         type: ServerMsgType.GameStart,
         payload: { seed, startTime, playerIndex: p.playerIndex, league: room.league, timeLimitSec: limitSec },
+      })
+    }
+    // Block E4: spectators get the same clock/league info (playerIndex -1 = "not a seat"). They
+    // render from the relay stream, so the seed rides along but is never used to act.
+    for (const s of room.spectators) {
+      this.send(s, {
+        type: ServerMsgType.GameStart,
+        payload: { seed, startTime, playerIndex: -1, league: room.league, timeLimitSec: limitSec },
       })
     }
     this.broadcastSnapshot(room)
@@ -948,11 +1071,21 @@ export class RoomServer {
     }, limitSec * 1000)
     limitTimer.unref?.()
     this.timeLimitTimers.set(room.code, limitTimer)
+    // Block E4: the round's clock, for spectators joining between rounds.
+    room.matchStartAt = startTime
+    room.matchLimitSec = limitSec
     for (const p of room.players) {
       if (!p.ws) continue
       this.send(p.ws, {
         type: ServerMsgType.GameStart,
         payload: { seed, startTime, playerIndex: p.playerIndex, league: room.league, timeLimitSec: limitSec, round: room.round },
+      })
+    }
+    // Block E4: spectators track the round via the same message (playerIndex -1 = not a seat).
+    for (const s of room.spectators) {
+      this.send(s, {
+        type: ServerMsgType.GameStart,
+        payload: { seed, startTime, playerIndex: -1, league: room.league, timeLimitSec: limitSec, round: room.round },
       })
     }
     this.matchLog.event(room.code, 'round_start', undefined, { round: room.round, seed })
@@ -1046,6 +1179,15 @@ export class RoomServer {
     for (const p of room.players) {
       if (!p.ws) continue
       this.send(p.ws, {
+        type: ServerMsgType.MatchOver,
+        payload: { reason: 'points' as MatchOverReason, winnerId: winner?.id ?? null, results },
+      })
+    }
+    // Block E4: spectators see the series verdict too.
+    room.matchStartAt = null
+    room.matchLimitSec = null
+    for (const s of room.spectators) {
+      this.send(s, {
         type: ServerMsgType.MatchOver,
         payload: { reason: 'points' as MatchOverReason, winnerId: winner?.id ?? null, results },
       })
@@ -1246,9 +1388,15 @@ export class RoomServer {
       ...(state ? { rngCalls: state.rngUsage } : {}),
     })
     this.matchLog.close(room.code, { reason, detail, winnerId: winner?.id ?? null })
+    // Block E4: the match clock is over — spectators stop counting down and see the results too.
+    room.matchStartAt = null
+    room.matchLimitSec = null
     for (const p of alive) {
       // `detail` rides to both seats: each of them renders its own point of view of the same event.
       this.send(p.ws, { type: ServerMsgType.MatchOver, payload: { reason, detail, winnerId: winner?.id ?? null, results } })
+    }
+    for (const s of room.spectators) {
+      this.send(s, { type: ServerMsgType.MatchOver, payload: { reason, detail, winnerId: winner?.id ?? null, results } })
     }
     this.broadcastSnapshot(room)
   }
@@ -1306,6 +1454,9 @@ export class RoomServer {
     room.seriesWins.clear()
     room.seriesLines.clear()
     room.betweenRounds = false
+    // Block E4: the match clock is reset with the room.
+    room.matchStartAt = null
+    room.matchLimitSec = null
     if (room.breakTimer) {
       clearTimeout(room.breakTimer)
       room.breakTimer = null
@@ -1321,6 +1472,18 @@ export class RoomServer {
 
   private onSocketClosed(ws: ClientSocket): void {
     this.violations.delete(ws)
+    // Block E4: a spectator socket leaves no trace beyond the room's watcher count — no seat, no
+    // grace timer, no forfeit. Drop it and let the «👁 N» counter tick down.
+    const specCode = this.spectatorSockets.get(ws)
+    if (specCode) {
+      this.spectatorSockets.delete(ws)
+      const room = this.rooms.get(specCode)
+      if (room && room.spectators.delete(ws)) {
+        this.matchLog.event(room.code, 'spectator_left', undefined, { spectators: room.spectators.size, reason: 'disconnect' })
+        this.broadcastSnapshot(room)
+      }
+      return
+    }
     const ctx = this.socketToPlayer.get(ws)
     if (!ctx) return
     this.socketToPlayer.delete(ws)
@@ -1513,6 +1676,8 @@ export class RoomServer {
       targeting: room.targeting,
       locked: room.password !== null,
       canForceStart: room.forceStartArmed,
+      // Block E4: how many spectators are watching (the lobby card shows «👁 N»).
+      spectators: room.spectators.size,
       // Block E3 (bo4): the live series scoreboard, so a rejoining client can rebuild it mid-series.
       ...(room.league === 'bo4' && room.round > 0
         ? {
@@ -1532,10 +1697,15 @@ export class RoomServer {
     this.broadcast(room, null, { type: ServerMsgType.RoomSnapshot, payload: { room: this.snapshot(room) } })
   }
 
-  /** Send to every connected player of the room; `except` may be null. */
+  /** Send to every connected player of the room plus its spectators; `except` may be null. */
   private broadcast(room: Room, except: ClientSocket | null, msg: ServerMessage): void {
     for (const p of room.players) {
       if (p.connected && p.ws && p.ws !== except) this.send(p.ws, msg)
+    }
+    // Block E4: spectators watch the same relay stream read-only. `except` is always a player socket
+    // (spectators send no relayed messages), so the guard never drops a spectator by accident.
+    for (const s of room.spectators) {
+      if (s !== except) this.send(s, msg)
     }
   }
 

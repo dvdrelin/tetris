@@ -39,6 +39,9 @@ export default defineComponent({
     // Per-card password prompt: a locked room asks for its code inline, not in a modal.
     const passwordPromptFor = ref<string | null>(null)
     const cardPasswords = ref<Record<string, string>>({})
+    // Block E4: a locked room can also be *watched*; the inline prompt is shared, but the action
+    // (join vs spectate) is tracked separately so the same password field serves both.
+    const spectatePasswordFor = ref<string | null>(null)
 
     const showCreate = ref(false)
     const createName = ref('')
@@ -76,6 +79,21 @@ export default defineComponent({
       mp.joinRoom(code, gameStore.playerName, cardPasswords.value[code] || undefined)
     }
 
+    // Block E4 (04_SPECTATOR_MODE.md): watch a room without a seat. Available even mid-match (the
+    // «Войти» button is disabled then, but a spectator may join at any point). A locked room asks
+    // for its password inline, same as joining.
+    function spectateCard(code: string, locked: boolean): void {
+      if (locked) {
+        spectatePasswordFor.value = spectatePasswordFor.value === code ? null : code
+        return
+      }
+      mp.spectateRoom(code, gameStore.playerName)
+    }
+
+    function spectateCardWithPassword(code: string): void {
+      mp.spectateRoom(code, gameStore.playerName, cardPasswords.value[code] || undefined)
+    }
+
     function openCreate(): void {
       createName.value = ''
       createTargeting.value = 'top'
@@ -106,9 +124,9 @@ export default defineComponent({
 
     return {
       mp, activeLeague, leagueTabs: LEAGUE_TABS, targetingLabels: TARGETING_LABELS, phaseLabels: PHASE_LABELS,
-      codeDraft, codePassword, passwordPromptFor, cardPasswords,
+      codeDraft, codePassword, passwordPromptFor, cardPasswords, spectatePasswordFor,
       showCreate, createName, createTargeting, createPassword, createError,
-      selectLeague, joinByCode, joinCard, joinCardWithPassword, openCreate, submitCreate, goMenu,
+      selectLeague, joinByCode, joinCard, joinCardWithPassword, spectateCard, spectateCardWithPassword, openCreate, submitCreate, goMenu,
     }
   },
 })
@@ -163,6 +181,7 @@ export default defineComponent({
           <span>хост: {{ r.hostName }}</span>
           <span data-testid="lobby-room-players">{{ r.players }}/{{ r.maxPlayers }}</span>
           <span v-if="r.league !== 'heads_up'" data-testid="lobby-room-targeting">{{ targetingLabels[r.targeting] }}</span>
+          <span v-if="r.spectators" data-testid="lobby-room-spectators">👁 {{ r.spectators }}</span>
         </div>
         <div v-if="passwordPromptFor === r.code" class="card-password">
           <input
@@ -176,15 +195,36 @@ export default defineComponent({
           />
           <button class="mp-btn" data-testid="lobby-card-join-password" @click="joinCardWithPassword(r.code)">Войти</button>
         </div>
-        <button
-          v-else
-          class="mp-btn card-join"
-          data-testid="lobby-room-join"
-          :disabled="!mp.connected || r.phase === 'playing' || r.players >= r.maxPlayers"
-          @click="joinCard(r.code, r.locked)"
-        >
-          {{ r.phase === 'playing' ? 'Занята' : r.players >= r.maxPlayers ? 'Полная' : r.locked ? '🔒 Войти' : 'Войти' }}
-        </button>
+        <div v-else-if="spectatePasswordFor === r.code" class="card-password">
+          <input
+            class="code-input"
+            data-testid="lobby-card-spectate-password"
+            v-model="cardPasswords[r.code]"
+            type="password"
+            maxlength="4"
+            placeholder="пароль"
+            @keyup.enter="spectateCardWithPassword(r.code)"
+          />
+          <button class="mp-btn" data-testid="lobby-card-spectate-confirm" @click="spectateCardWithPassword(r.code)">👁 Смотреть</button>
+        </div>
+        <div v-else class="card-actions">
+          <button
+            class="mp-btn card-join"
+            data-testid="lobby-room-join"
+            :disabled="!mp.connected || r.phase === 'playing' || r.players >= r.maxPlayers"
+            @click="joinCard(r.code, r.locked)"
+          >
+            {{ r.phase === 'playing' ? 'Занята' : r.players >= r.maxPlayers ? 'Полная' : r.locked ? '🔒 Войти' : 'Войти' }}
+          </button>
+          <button
+            class="mp-btn card-spectate"
+            data-testid="lobby-room-spectate"
+            :disabled="!mp.connected"
+            @click="spectateCard(r.code, r.locked)"
+          >
+            👁 Наблюдать
+          </button>
+        </div>
       </div>
     </div>
 
@@ -331,7 +371,9 @@ export default defineComponent({
 .card-name { color: #e8f8ff; font-weight: 700; }
 .card-badges { display: flex; gap: 6px; align-items: center; }
 .card-meta { display: flex; gap: 14px; color: #8aa; font-size: 13px; }
-.card-join { align-self: flex-end; padding: 6px 16px; }
+.card-actions { display: flex; gap: 8px; align-self: flex-end; }
+.card-join { padding: 6px 16px; }
+.card-spectate { padding: 6px 16px; border-color: #8fd6ff; color: #8fd6ff; background: rgba(80, 160, 255, 0.08); }
 .card-password { display: flex; gap: 8px; }
 .card-password .mp-btn { padding: 6px 16px; }
 .badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; border: 1px solid; }
