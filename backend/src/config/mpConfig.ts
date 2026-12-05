@@ -57,6 +57,21 @@ export const MP_CONFIG = Object.freeze({
    * the start after this long. 0 disables the force-start path.
    */
   readyCheckTimeoutMs: num('MP_READY_CHECK_TIMEOUT_MS', 60_000),
+  /**
+   * Block F (05_RATING_ELO_SYSTEM.md §4): the matchmaking queue. The server scans the queues every
+   * `queueScanMs`. Admission widens with the wait: base |ΔMMR| < `queueBaseTolerance` +
+   * (RD_A+RD_B)/2 × 0.5; after `queueWideAfterMs` → `queueWideTolerance` + (RD_A+RD_B) × 0.5;
+   * after `queueOpenAfterMs` → no limit. heads_up/bo4 match in pairs, shortlist collects a group
+   * of 4 (owner decision: once the first in the queue has waited past `queueOpenAfterMs`, a match
+   * starts with whoever is there — minimum 2).
+   */
+  queueScanMs: num('MP_QUEUE_SCAN_MS', 2_000),
+  queueBaseTolerance: num('MP_QUEUE_BASE_TOLERANCE', 200),
+  queueWideTolerance: num('MP_QUEUE_WIDE_TOLERANCE', 400),
+  queueWideAfterMs: num('MP_QUEUE_WIDE_AFTER_MS', 30_000),
+  queueOpenAfterMs: num('MP_QUEUE_OPEN_AFTER_MS', 60_000),
+  /** How long the pre-match popup gives a confirmation (§4.2 timeout_sec = 10). */
+  matchConfirmSec: num('MP_MATCH_CONFIRM_SEC', 10),
   /** How often scheduled garbage is checked against the clock and shipped out. */
   garbageSweepMs: num('MP_GARBAGE_SWEEP_MS', 250),
   /** GDD room.fast_phrase: one preset phrase per player per window, length cap 50. */

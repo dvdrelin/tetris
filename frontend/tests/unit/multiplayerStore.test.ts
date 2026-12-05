@@ -973,3 +973,142 @@ describe('block E4: spectator mode', () => {
     expect(ws().lastSent().type).toBe(ClientMsgType.LeaveRoom)
   })
 })
+
+// Block F (05_RATING §4): the client half of matchmaking — the queue state machine, the pre-match
+// popup (§4.2) with its confirm countdown, and the local resets the server cannot message for
+// (a collapsed match, a dropped socket, a seated room). Driven through the real handler seam.
+describe('block F: matchmaking queue and pre-match popup', () => {
+  /** Feeds the production pair: queue_status found immediately followed by match_found. */
+  function feedMatchFound(confirmSec = 10): void {
+    ws().feed({ type: ServerMsgType.QueueStatus, payload: { state: 'found', waitedSec: 7 } })
+    ws().feed({
+      type: ServerMsgType.MatchFound,
+      payload: {
+        matchId: 'm-1',
+        league: 'heads_up',
+        players: [
+          { name: 'Alice', mmr: 1000 },
+          { name: 'Bob', mmr: 1010 },
+        ],
+        confirmSec,
+      },
+    })
+  }
+
+  test('joinQueue sends the wire message with league, name and profileId, and flips queueState', () => {
+    const store = setupStore()
+    store.joinQueue('Alice', 'shortlist')
+    const msg = ws().lastSent()
+    expect(msg.type).toBe(ClientMsgType.QueueJoin)
+    expect(msg.payload).toMatchObject({ league: 'shortlist', name: 'Alice' })
+    expect(msg.payload.profileId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(store.queueState).toEqual({ state: 'queued', waitedSec: 0 })
+    expect(store.matchFound).toBeNull()
+  })
+
+  test('joinQueue while searching is a no-op (no second wire message)', () => {
+    const store = setupStore()
+    store.joinQueue('Alice', 'heads_up')
+    store.joinQueue('Alice', 'bo4')
+    const joins = ws().sent.filter((m) => m.type === ClientMsgType.QueueJoin)
+    expect(joins).toHaveLength(1)
+  })
+
+  test('queue_status queued restarts the ticker from the server waited seconds (a requeue)', () => {
+    const store = setupStore()
+    store.joinQueue('Alice', 'heads_up')
+    ws().feed({ type: ServerMsgType.QueueStatus, payload: { state: 'queued', waitedSec: 42 } })
+    expect(store.queueState).toEqual({ state: 'queued', waitedSec: 42 })
+    expect(store.queueWaitedSec).toBe(42)
+  })
+
+  test('match_found opens the popup with the cards and the countdown', () => {
+    const store = setupStore()
+    store.joinQueue('Alice', 'heads_up')
+    feedMatchFound()
+    expect(store.queueState?.state).toBe('found')
+    expect(store.matchFound?.players).toEqual([
+      { name: 'Alice', mmr: 1000 },
+      { name: 'Bob', mmr: 1010 },
+    ])
+    expect(store.matchFound?.confirmSec).toBe(10)
+    expect(store.confirmLeft).toBe(10)
+    expect(store.matchConfirmed).toBe(false)
+  })
+
+  test('confirmMatch sends queue_confirm; a confirmed seat survives the countdown until the room seats us', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      store.joinQueue('Alice', 'heads_up')
+      feedMatchFound()
+      store.confirmMatch()
+      expect(ws().lastSent()).toEqual({ type: ClientMsgType.QueueConfirm })
+      expect(store.matchConfirmed).toBe(true)
+      jest.advanceTimersByTime(10_000) // the window lapses — but we confirmed
+      expect(store.matchFound).not.toBeNull()
+      expect(store.confirmLeft).toBe(0)
+      ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: roomSnapshot(), token: 't', playerId: 'p1' } })
+      expect(store.room?.code).toBe('AB12')
+      expect(store.matchFound).toBeNull()
+      expect(store.queueState).toBeNull()
+      expect(store.matchConfirmed).toBe(false)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('the countdown lapses locally when nobody confirms — no wire message', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      store.joinQueue('Alice', 'heads_up')
+      feedMatchFound()
+      jest.advanceTimersByTime(9_000)
+      expect(store.confirmLeft).toBe(1)
+      expect(store.matchFound).not.toBeNull()
+      jest.advanceTimersByTime(1_000)
+      expect(store.confirmLeft).toBe(0)
+      // The server collapsed the match in silence — the local state resets on its own.
+      expect(store.matchFound).toBeNull()
+      expect(store.queueState).toBeNull()
+      const queueMsgs = ws().sent.filter(
+        (m) => m.type === ClientMsgType.QueueDecline || m.type === ClientMsgType.QueueLeave,
+      )
+      expect(queueMsgs).toHaveLength(0)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('declineMatch sends queue_decline and clears the local search state', () => {
+    const store = setupStore()
+    store.joinQueue('Alice', 'heads_up')
+    feedMatchFound()
+    store.declineMatch()
+    expect(ws().lastSent()).toEqual({ type: ClientMsgType.QueueDecline })
+    expect(store.matchFound).toBeNull()
+    expect(store.queueState).toBeNull()
+  })
+
+  test('leaveQueue sends queue_leave and clears the search state', () => {
+    const store = setupStore()
+    store.joinQueue('Alice', 'heads_up')
+    store.leaveQueue()
+    expect(ws().lastSent()).toEqual({ type: ClientMsgType.QueueLeave })
+    expect(store.queueState).toBeNull()
+  })
+
+  test('a socket close during the search clears the queue state (the server dropped us)', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      store.joinQueue('Alice', 'heads_up')
+      ws().close()
+      expect(store.queueState).toBeNull()
+      expect(store.connected).toBe(false)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+})

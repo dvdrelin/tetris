@@ -41,6 +41,9 @@ export const MATCH_LOG_SCHEMA = 3
 /** Жизнь комнаты до первого матча: эти строки буферизуются и попадают в заголовок следующего файла. */
 const PREMATCH_EVENTS = new Set([
   'seat_joined', 'seat_rejoined', 'seat_removed_left', 'grace_expired', 'leave_room', 'socket_closed',
+  // Block F: a matched room is seated before its first match file exists — the seating line is
+  // buffered like the seat lines and rides along in the header of the match it started.
+  'mm_seated',
 ])
 
 export interface MatchLogLine {

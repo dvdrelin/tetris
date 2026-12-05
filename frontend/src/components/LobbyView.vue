@@ -65,6 +65,15 @@ export default defineComponent({
     const profileLevel = computed(() => mp.myProfile?.level ?? 1)
     const profileGames = computed(() => mp.myProfile?.gamesPlayed ?? 0)
 
+    // Block F: the quick-match button searches the queue of the active league (§4).
+    const activeLeagueLabel = computed(
+      () => LEAGUE_TABS.find((t) => t.id === activeLeague.value)?.label ?? activeLeague.value,
+    )
+
+    function quickMatch(): void {
+      mp.joinQueue(gameStore.playerName, activeLeague.value)
+    }
+
     function selectLeague(league: LeagueType): void {
       activeLeague.value = league
       mp.startLobbyPolling(league) // re-poll immediately for the newly selected tab
@@ -136,8 +145,9 @@ export default defineComponent({
       mp, activeLeague, leagueTabs: LEAGUE_TABS, targetingLabels: TARGETING_LABELS, phaseLabels: PHASE_LABELS,
       codeDraft, codePassword, passwordPromptFor, cardPasswords, spectatePasswordFor,
       showCreate, createName, createTargeting, createPassword, createError,
-      profileMmr, profileTier, profileLevel, profileGames,
+      profileMmr, profileTier, profileLevel, profileGames, activeLeagueLabel,
       selectLeague, joinByCode, joinCard, joinCardWithPassword, spectateCard, spectateCardWithPassword, openCreate, submitCreate, goMenu,
+      quickMatch,
     }
   },
 })
@@ -174,6 +184,23 @@ export default defineComponent({
       >
         {{ tab.label }}
       </button>
+    </div>
+
+    <!-- Block F (§4): quick match — the queue of the active league. While searching the button
+         becomes the status strip with the cancel; the popup takes over when the match forms. -->
+    <button
+      v-if="!mp.queueState && !mp.matchFound"
+      class="mp-btn mp-btn-big quick-match-btn"
+      data-testid="lobby-quick-match"
+      :disabled="!mp.connected"
+      @click="quickMatch"
+    >
+      🎯 Найти матч · {{ activeLeagueLabel }}
+    </button>
+
+    <div v-else-if="mp.queueState?.state === 'queued' && !mp.matchFound" class="queue-status" data-testid="queue-status">
+      <span class="queue-status-text">Ищем матч… {{ mp.queueWaitedSec }}s</span>
+      <button class="mp-btn mp-btn-ghost" data-testid="queue-cancel" @click="mp.leaveQueue()">Отмена</button>
     </div>
 
     <div v-if="!mp.connected" class="mp-hint">Подключение…</div>
@@ -328,6 +355,43 @@ export default defineComponent({
         </div>
       </div>
     </div>
+
+    <!-- Block F (§4.2): the pre-match popup — player cards with MMR, the confirm countdown and
+         [Готов]/[Отменить]. Confirming seats everyone into a room (the App switches views on
+         RoomCreated); declining (or the countdown lapsing) ends our search. -->
+    <div v-if="mp.matchFound" class="modal-backdrop" data-testid="match-found">
+      <div class="modal match-modal">
+        <h3 class="modal-title">МАТЧ НАЙДЕН!</h3>
+        <div class="match-players">
+          <div
+            v-for="(p, i) in mp.matchFound.players"
+            :key="i"
+            class="match-player"
+            :data-testid="`match-player-${i}`"
+          >
+            <span class="match-player-name" data-testid="match-player-name">{{ p.name }}</span>
+            <span class="match-player-mmr" data-testid="match-player-mmr">{{ p.mmr }} MMR</span>
+          </div>
+        </div>
+        <div v-if="mp.matchConfirmed" class="mp-hint match-waiting" data-testid="match-waiting">
+          Готов — ждём остальных…
+        </div>
+        <div v-else class="match-countdown" data-testid="match-countdown">
+          ⏳ Подтверждение {{ mp.confirmLeft }} с
+        </div>
+        <div class="modal-actions">
+          <button
+            class="mp-btn mp-btn-big"
+            data-testid="match-confirm"
+            :disabled="mp.matchConfirmed || mp.confirmLeft <= 0"
+            @click="mp.confirmMatch()"
+          >
+            Готов
+          </button>
+          <button class="mp-btn mp-btn-ghost" data-testid="match-decline" @click="mp.declineMatch()">Отменить</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -471,4 +535,32 @@ export default defineComponent({
 .targeting-btn { padding: 6px 12px; font-size: 13px; }
 .targeting-btn.active { border-color: #ffe600; color: #ffe600; }
 .modal-actions { display: flex; flex-direction: column; gap: 8px; }
+/* Block F: quick match, the queue status strip and the pre-match popup (§4.2). */
+.quick-match-btn { letter-spacing: 1px; }
+.queue-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid #00f5ff;
+  border-radius: 8px;
+  background: rgba(0, 245, 255, 0.08);
+}
+.queue-status-text { color: #00f5ff; letter-spacing: 1px; }
+.match-modal { border-color: #ffe600; }
+.match-players { display: flex; flex-direction: column; gap: 8px; }
+.match-player {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border: 1px solid #234;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.match-player-name { color: #dfeeee; }
+.match-player-mmr { color: #ffe600; font-variant-numeric: tabular-nums; }
+.match-countdown { text-align: center; color: #ffe600; letter-spacing: 1px; }
+.match-waiting { text-align: center; }
 </style>

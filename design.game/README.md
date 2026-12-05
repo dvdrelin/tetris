@@ -25,12 +25,17 @@
 | Дизайн-документ | Статус |
 |---|---|
 | 01 GDD: seed-система, `global_step`, верификация `piece_lock`, garbage-атаки с Queue Delay + Counteract, Perfect Clear + иммунитет, чат комнаты, fast phrase, Ready Check | ✅ реализовано в MVP (комнаты — по коду; список комнат/лобби-лист и глобальный чат — вне v1) |
-| 01 GDD: лиги, лобби-список, 4 игрока/BO4/Shortlist | ⏳ блок E, вне v1 |
+| 01 GDD: лиги, лобби-список, 4 игрока/BO4/Shortlist | ✅ реализовано в блоке E (PR #2, на ревью) |
 | 02_GAME_CONFIG.json | ✅ зеркало в `backend/src/config/mpBalance.ts` (числа совпадают, v1.0.0); предложения 06-дока по балансировке **не** применялись |
 | 03 Sequence diagrams | ✅ соответствующие потоки реализованы (цикл матча, раздача, Queue Delay + Counteract, Perfect Clear); Ready Check Timeout — упрощён до ready-статусов без таймаута |
-| 04 Spectator mode | ⏳ не реализован (блок E) |
-| 05 Rating/Glicko-2 | ⏳ не реализован (блок E) |
+| 04 Spectator mode | ✅ реализовано в блоке E (PR #2, на ревью) |
+| 05 Rating/Glicko-2 | ✅ упрощённая редакция — блок E5 (PR #2, на ревью); matchmaking (§4) — блок F (ветка `dev/block-f`) |
 | 06 Deep-dive промпты | частично superseded: P3 (реконнект) реализован иначе — rejoin по токену + grace + мягкий ресинхрон шагов (`docs/MP_NETWORK.md`); P9c (anti-spam fast phrase) реализован; P1/P2/P4/P6/P7 (баланс) не применялись; P5/P8 (рейтинг) — блок E; P9a (JSON Schema) и P9b (colorblind) не сделаны |
+
+> **Блок F — матчмейкинг (§4 документа 05), реализован 2026-12-05** (ветка `dev/block-f`):
+> очереди по лигам, скан с расширяющимся допуском, pre-match popup с подтверждением, посадка
+> в комнату с авто-ready. Статус-заметка — в начале §4 `05_RATING_ELO_SYSTEM.md`, план —
+> `docs/PLAN_BLOCK_F.md`.
 
 ---
 
