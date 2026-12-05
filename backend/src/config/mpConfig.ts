@@ -39,6 +39,15 @@ export const MP_CONFIG = Object.freeze({
    */
   shortlistTimeLimitSec: num('MP_SHORTLIST_TIME_LIMIT_SEC', 300),
   /**
+   * Block E3 (BO4, GDD §3.1 + deep-dive P7): a series of short rounds, first to `bo4WinsNeeded`
+   * round wins takes the match, capped at `bo4MaxRounds`. Each round is a fresh-seed mini-match
+   * (shortlist-style) of `bo4RoundTimeLimitSec` with a `bo4BreakMs` pause between rounds.
+   */
+  bo4WinsNeeded: num('MP_BO4_WINS_NEEDED', 3),
+  bo4MaxRounds: num('MP_BO4_MAX_ROUNDS', 5),
+  bo4RoundTimeLimitSec: num('MP_BO4_ROUND_TIME_LIMIT_SEC', 90),
+  bo4BreakMs: num('MP_BO4_BREAK_MS', 5_000),
+  /**
    * Block E (GDD §3.3): once a room is full and somebody refuses to ready up, the host may force
    * the start after this long. 0 disables the force-start path.
    */

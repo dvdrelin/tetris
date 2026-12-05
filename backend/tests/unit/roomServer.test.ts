@@ -249,7 +249,7 @@ describe('block E: leagues, lobby list, passwords, profile ids', () => {
     expect(bo4[0]).toMatchObject({ league: 'bo4', targeting: 'random', locked: false })
   })
 
-  test('shortlist rooms start (block E2); bo4 rooms still wait for their rules (E3)', () => {
+  test('shortlist and bo4 rooms start (blocks E2/E3)', () => {
     const server = newServer()
     const hostWs = connect(server)
     hostWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'shortlist', targeting: 'all' } })
@@ -263,15 +263,17 @@ describe('block E: leagues, lobby list, passwords, profile ids', () => {
     expect(start).toHaveLength(1)
     expect(start[0].payload).toMatchObject({ league: 'shortlist', timeLimitSec: 300 })
 
-    // bo4 is the next stage: created and listed, but it does not start yet.
+    // E3: bo4 now runs too — a 2-seat series opens its first round once both seats are ready.
     const boWs = connect(server)
     boWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Bo', league: 'bo4' } })
     const boCode = boWs.lastOf(ServerMsgType.RoomCreated).payload.room.code
     const boGuest = joinRoom(server, boCode, 'BoGuest')
     boWs.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
     boGuest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
-    expect(boWs.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('lobby')
-    expect(boWs.of(ServerMsgType.GameStart)).toHaveLength(0)
+    expect(boWs.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('playing')
+    const boStart = boWs.of(ServerMsgType.GameStart)
+    expect(boStart).toHaveLength(1)
+    expect(boStart[0].payload).toMatchObject({ league: 'bo4', round: 1, timeLimitSec: 90 })
   })
 })
 
@@ -388,6 +390,92 @@ describe('block E2: shortlist elimination and force start', () => {
     guest.emitMessage({ type: ClientMsgType.ForceStart })
     expect(guest.of(ServerMsgType.GameStart)).toHaveLength(0)
     expect(guest.lastOf(ServerMsgType.Error).payload.code).toBe(MpErrorCode.BadRequest)
+  })
+})
+
+describe('block E3: bo4 series', () => {
+  test('a bo4 room opens round 1 and carries the live series on the snapshot', () => {
+    const server = newServer()
+    const host = connect(server)
+    host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'bo4' } })
+    const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const hostId = host.lastOf(ServerMsgType.RoomCreated).payload.playerId
+    const guest = joinRoom(server, code, 'Guest')
+    host.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+
+    // Round 1 is live: both seats get game_start with the bo4 league, its 90 s clock and the round no.
+    expect(host.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('playing')
+    const start = host.lastOf(ServerMsgType.GameStart)
+    expect(start.payload).toMatchObject({ league: 'bo4', round: 1, timeLimitSec: 90 })
+    // The snapshot carries the series scoreboard so a rejoin can rebuild it.
+    const series = host.lastOf(ServerMsgType.RoomSnapshot).payload.room.series
+    expect(series).toMatchObject({ round: 1 })
+    expect(series.wins[hostId]).toBe(0)
+  })
+
+  test('first to 3 round wins takes the match (each round won by the opponent surrendering)', () => {
+    jest.useFakeTimers()
+    try {
+      const server = newServer()
+      const host = connect(server)
+      host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'bo4' } })
+      const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+      const hostId = host.lastOf(ServerMsgType.RoomCreated).payload.playerId
+      const guest = joinRoom(server, code, 'Guest')
+      host.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+      guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+
+      for (let round = 1; round <= 3; round++) {
+        // The guest surrenders each round → the host is the last seat standing and takes the round.
+        guest.emitMessage({ type: ClientMsgType.Surrender, payload: { cause: 'topout' } })
+        const over = host.lastOf(ServerMsgType.RoundOver)
+        expect(over.payload).toMatchObject({ round, winnerId: hostId, reason: 'last_standing' })
+        expect(over.payload.wins[hostId]).toBe(round)
+        if (round < 3) {
+          // The series is not decided: a break precedes the next round on a fresh seed.
+          expect(host.lastOf(ServerMsgType.BreakStart).payload).toMatchObject({ round, nextRound: round + 1 })
+          jest.advanceTimersByTime(MP_CONFIG.bo4BreakMs + 50)
+          expect(host.lastOf(ServerMsgType.GameStart).payload.round).toBe(round + 1)
+        }
+      }
+      // Three wins decide the series.
+      const matchOver = host.lastOf(ServerMsgType.MatchOver)
+      expect(matchOver.payload.reason).toBe('points')
+      expect(matchOver.payload.winnerId).toBe(hostId)
+      expect(matchOver.payload.results[0]).toMatchObject({ name: 'Host', placement: 1, wins: 3 })
+      expect(host.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('over')
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('rounds that time out with no lines award no win; a winless series ends in a draw', () => {
+    jest.useFakeTimers()
+    try {
+      const server = newServer()
+      const host = connect(server)
+      host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'bo4' } })
+      const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+      const guest = joinRoom(server, code, 'Guest')
+      host.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+      guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+
+      // Nobody clears a line: every round times out, awards no win, and the series goes the distance.
+      for (let round = 1; round <= MP_CONFIG.bo4MaxRounds; round++) {
+        jest.advanceTimersByTime(MP_CONFIG.bo4RoundTimeLimitSec * 1000 + 50)
+        expect(host.lastOf(ServerMsgType.RoundOver).payload).toMatchObject({ round, winnerId: null, reason: 'survival' })
+        if (round < MP_CONFIG.bo4MaxRounds) {
+          jest.advanceTimersByTime(MP_CONFIG.bo4BreakMs + 50)
+        }
+      }
+      const matchOver = host.lastOf(ServerMsgType.MatchOver)
+      expect(matchOver.payload.reason).toBe('points')
+      expect(matchOver.payload.winnerId).toBeNull() // equal wins and equal lines → a draw
+      expect(matchOver.payload.results[0].wins).toBe(0)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 })
 

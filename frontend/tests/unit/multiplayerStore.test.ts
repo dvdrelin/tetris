@@ -741,3 +741,102 @@ describe('block E2: elimination and force start', () => {
     }
   })
 })
+
+describe('block E3: bo4 rounds and series', () => {
+  const bo4Room = (over: Partial<RoomSnapshot> = {}) =>
+    roomSnapshot({ league: 'bo4', maxPlayers: 4, ...over })
+
+  test('a snapshot carrying the series seeds the scoreboard', () => {
+    const store = setupStore()
+    ws().feed({
+      type: ServerMsgType.RoomSnapshot,
+      payload: {
+        room: bo4Room({
+          phase: 'playing',
+          series: { round: 2, wins: { p1: 1, p2: 0 }, lines: { p1: 30, p2: 12 }, winsNeeded: 3, maxRounds: 5 },
+        }),
+      },
+    })
+    expect(store.seriesState?.round).toBe(2)
+    expect(store.seriesState?.wins.p1).toBe(1)
+    expect(store.seriesState?.winsNeeded).toBe(3)
+    expect(store.seriesState?.maxRounds).toBe(5)
+  })
+
+  test('round over records the result + series score and freezes the engine', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: bo4Room(), token: 't', playerId: 'p1' } })
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 7, startTime: Date.now() + 50, playerIndex: 0, league: 'bo4', timeLimitSec: 90, round: 1 },
+      })
+      jest.advanceTimersByTime(60)
+      expect(store.mpGameState.isRunning).toBe(true)
+
+      ws().feed({
+        type: ServerMsgType.RoundOver,
+        payload: { round: 1, winnerId: 'p1', reason: 'last_standing', wins: { p1: 1, p2: 0 }, lines: { p1: 20, p2: 5 } },
+      })
+      expect(store.roundOverInfo?.winnerId).toBe('p1')
+      expect(store.roundOverInfo?.reason).toBe('last_standing')
+      expect(store.seriesState?.round).toBe(1)
+      expect(store.seriesState?.wins.p1).toBe(1)
+      // The board is frozen for the break: ticking no longer produces locks.
+      const locksBefore = ws().sent.filter((m) => m.type === ClientMsgType.PieceLock).length
+      for (let i = 0; i < 60; i++) store.mpTick(250)
+      const locksAfter = ws().sent.filter((m) => m.type === ClientMsgType.PieceLock).length
+      expect(locksAfter).toBe(locksBefore)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('break start arms the countdown; the next round clears it and advances the seed', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: bo4Room(), token: 't', playerId: 'p1' } })
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 7, startTime: Date.now() + 50, playerIndex: 0, league: 'bo4', timeLimitSec: 90, round: 1 },
+      })
+      ws().feed({
+        type: ServerMsgType.BreakStart,
+        payload: { round: 1, nextRound: 2, nextRoundAt: Date.now() + 5000, wins: { p1: 1, p2: 0 }, lines: { p1: 20, p2: 5 } },
+      })
+      expect(store.breakInfo?.nextRound).toBe(2)
+      // A fresh round (new seed) clears the break and the round flash, and carries the round number.
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 8, startTime: Date.now() + 50, playerIndex: 0, league: 'bo4', timeLimitSec: 90, round: 2 },
+      })
+      expect(store.breakInfo).toBeNull()
+      expect(store.roundOverInfo).toBeNull()
+      expect(store.match?.seed).toBe(8)
+      expect(store.match?.round).toBe(2)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('a decided series ends with a points verdict carrying round wins', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: bo4Room(), token: 't', playerId: 'p1' } })
+    ws().feed({
+      type: ServerMsgType.MatchOver,
+      payload: {
+        reason: 'points',
+        winnerId: 'p1',
+        results: [
+          { playerId: 'p1', name: 'Host', placement: 1, score: 0, lines: 55, wins: 3 },
+          { playerId: 'p2', name: 'Guest', placement: 2, score: 0, lines: 40, wins: 1 },
+        ],
+      },
+    })
+    expect(store.matchOverInfo?.reason).toBe('points')
+    expect(store.matchOverInfo?.winnerId).toBe('p1')
+    expect(store.matchOverInfo?.results[0].wins).toBe(3)
+  })
+})

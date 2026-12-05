@@ -10,7 +10,7 @@ import type { PieceTrace } from '../engine/game-engine';
 
 /**
  * Room league (GDD §3.1). `heads_up` is the 1v1 MVP mode; `shortlist` (4-player last-man-standing)
- * and `bo4` (round series, first to 4 round wins) arrive with block E. The wire value is carried in
+ * and `bo4` (round series, first to 3 round wins) arrive with block E. The wire value is carried in
  * `game_start` and the room snapshot so every client knows which rules the room plays under.
  */
 export type LeagueType = 'heads_up' | 'shortlist' | 'bo4'
@@ -234,6 +234,10 @@ export enum ServerMsgType {
   OpponentDropped = 'opponent_dropped', // a seat lost its socket mid-match; the seat is held for a rejoin
   /** Block E (shortlist/bo4): a player is out of the running match; the rest keep playing. */
   PlayerEliminated = 'player_eliminated',
+  /** Block E3 (bo4): a round of the series ended — who won it and the running series score. */
+  RoundOver = 'round_over',
+  /** Block E3 (bo4): a break between rounds — when the next one starts (series continues). */
+  BreakStart = 'break_start',
   ResyncRequest = 'resync_request', // your step counter is ahead: retransmit the missing piece_locks
   MatchOver = 'match_over',
   Pong = 'pong',
@@ -277,6 +281,25 @@ export interface RoomSnapshot {
    * the host may now start anyway (`force_start`).
    */
   canForceStart: boolean;
+  /**
+   * Block E3 (bo4): the running series state, so a rejoining client can rebuild the scoreboard.
+   * Absent for single-round leagues and before the first round.
+   */
+  series?: RoomSeriesState;
+}
+
+/** Block E3 (bo4): the series scoreboard carried on the room snapshot. */
+export interface RoomSeriesState {
+  /** The round in progress (or the last one played); 1-based. */
+  round: number;
+  /** Rounds won per playerId. */
+  wins: Record<string, number>;
+  /** Certified lines summed across rounds, per playerId. */
+  lines: Record<string, number>;
+  /** Round wins needed to take the series (backend `bo4WinsNeeded`). */
+  winsNeeded: number;
+  /** Maximum rounds the series can last (backend `bo4MaxRounds`). */
+  maxRounds: number;
 }
 
 /** One row of the public lobby list (GET /api/mp/rooms). No passwords, no player ids. */
@@ -353,6 +376,8 @@ export interface GameStartPayload {
    * The client shows a countdown and the server is the one that ends the match on it.
    */
   timeLimitSec: number;
+  /** Block E3 (bo4): which round of the series this is (1-based). Absent for single-round leagues. */
+  round?: number;
 }
 
 export type MatchOverReason = 'surrender' | 'forfeit' | 'survival' | 'points' | 'topout' | 'last_standing';
@@ -366,6 +391,36 @@ export interface PlayerEliminatedPayload {
   reason: EliminationReason;
   /** Survivors still in the match (shortlist/bo4); empty once the match is decided. */
   survivors: string[];
+}
+
+/** How a bo4 round ended: the last seat standing, or the clock ran out (top scorer won). */
+export type RoundOverReason = 'last_standing' | 'survival';
+
+/**
+ * Block E3 (bo4): one round of the series is over. `winnerId` is the seat that took the round
+ * (null on a dead heat at the time limit); `wins`/`lines` are the running series totals after
+ * this round, keyed by playerId — the client keeps its scoreboard honest between rounds.
+ */
+export interface RoundOverPayload {
+  round: number;
+  winnerId: string | null;
+  reason: RoundOverReason;
+  wins: Record<string, number>;
+  lines: Record<string, number>;
+}
+
+/**
+ * Block E3 (bo4): the series is not decided yet — a short break precedes the next round.
+ * `nextRoundAt` is the wall-clock ms when the next `game_start` arrives.
+ */
+export interface BreakStartPayload {
+  /** The round that just ended. */
+  round: number;
+  /** The round that is coming. */
+  nextRound: number;
+  nextRoundAt: number;
+  wins: Record<string, number>;
+  lines: Record<string, number>;
 }
 
 /**
@@ -443,6 +498,8 @@ export interface MatchResult {
   /** Engine counters reported at `piece_lock` time until block D certifies them. */
   score: number;
   lines: number;
+  /** Block E3 (bo4): rounds won across the series. Absent for single-round leagues. */
+  wins?: number;
 }
 
 export interface MatchOverPayload {
@@ -502,6 +559,8 @@ export type ServerMessage =
   | { type: ServerMsgType.GarbageApplied; payload: GarbageAppliedPayload }
   | { type: ServerMsgType.OpponentDropped; payload: OpponentDroppedPayload }
   | { type: ServerMsgType.PlayerEliminated; payload: PlayerEliminatedPayload }
+  | { type: ServerMsgType.RoundOver; payload: RoundOverPayload }
+  | { type: ServerMsgType.BreakStart; payload: BreakStartPayload }
   | { type: ServerMsgType.ResyncRequest; payload: ResyncRequestPayload }
   | { type: ServerMsgType.MatchOver; payload: MatchOverPayload }
   | { type: ServerMsgType.Pong; payload: PongPayload }

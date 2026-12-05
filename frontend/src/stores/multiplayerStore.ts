@@ -11,6 +11,7 @@ import {
   PieceType, PIECE_SHAPES, buildPiece, BoardManager, GameEngine,
   GarbageAppliedPayload, OpponentDroppedPayload, SurrenderPayload, ConnTestAckPayload,
   RoomListItem, LeagueType, TargetingMode, loadProfileId, EliminationReason,
+  RoundOverPayload, BreakStartPayload, RoomSeriesState,
 } from '@neon-tetris/shared'
 import { GameMode, GameOverReason } from '@neon-tetris/shared/domain/types'
 import { AnyCommand, CommandType } from '@neon-tetris/shared/cqrs/commands'
@@ -154,6 +155,16 @@ export const useMultiplayerStore = defineStore('multiplayer', () => {
    * the others, so the engine stops but the screen stays until the final verdict arrives.
    */
   const myEliminatedReason = ref<EliminationReason | null>(null)
+  /**
+   * Block E3 (bo4): the live series scoreboard (rounds won / total lines per seat) plus the series
+   * format (`winsNeeded`/`maxRounds`). Seeded from the room snapshot and kept current by
+   * `round_over`/`break_start`; null outside a bo4 room.
+   */
+  const seriesState = ref<RoomSeriesState | null>(null)
+  /** Block E3 (bo4): the most recent finished round's result (drives the «раунд окончен» flash). */
+  const roundOverInfo = ref<RoundOverPayload | null>(null)
+  /** Block E3 (bo4): the active between-rounds break — `nextRoundAt` drives the countdown. */
+  const breakInfo = ref<BreakStartPayload | null>(null)
   /** Code of a room we were dropped from (stale/rotated ticket) — the join form names it. */
   const lostRoomCode = ref<string | null>(null)
   /** Result of the last room-side link test («Тест связи»), null until one has run. */
@@ -316,6 +327,9 @@ let rejectedSteps = new Set<number>()
       }
       case ServerMsgType.RoomSnapshot:
         room.value = msg.payload.room
+        // Block E3 (bo4): the snapshot is the authoritative series scoreboard (and carries the
+        // series format), so a rejoin or a round transition rebuilds the board from it.
+        seriesState.value = msg.payload.room.series ?? null
         if (room.value.phase !== 'playing' && !matchOverInfo.value) resetMatchLocal()
         // The dropped seat came back — stop warning the players who are still in the match.
         if (dropNotice.value && msg.payload.room.players.every((p) => p.connected)) {
@@ -361,6 +375,27 @@ let rejectedSteps = new Set<number>()
         } else {
           lastEvent.value = `${p.name} выбыл`
         }
+        break
+      }
+      case ServerMsgType.RoundOver: {
+        // Block E3 (bo4): the round is over. Freeze our engine (this round's participation is done —
+        // even the winner's board stops during the break) and keep the result + series score.
+        const p = msg.payload
+        roundOverInfo.value = p
+        const base = seriesState.value
+        seriesState.value = {
+          round: p.round,
+          wins: p.wins,
+          lines: p.lines,
+          winsNeeded: base?.winsNeeded ?? 0,
+          maxRounds: base?.maxRounds ?? 0,
+        }
+        stopEngine()
+        break
+      }
+      case ServerMsgType.BreakStart: {
+        // Block E3 (bo4): between rounds — `nextRoundAt` drives the «следующий раунд через…» countdown.
+        breakInfo.value = msg.payload
         break
       }
       case ServerMsgType.ResyncRequest: {
@@ -591,6 +626,10 @@ let rejectedSteps = new Set<number>()
     room.value = null
     myId.value = null
     matchOverInfo.value = null
+    // Block E3 (bo4): drop the series scoreboard/flash/break so the next room starts clean.
+    seriesState.value = null
+    roundOverInfo.value = null
+    breakInfo.value = null
     resetMatchLocal()
   }
 
@@ -620,6 +659,13 @@ let rejectedSteps = new Set<number>()
     rejectedSteps = new Set()
     lockRejected.value = null
     myEliminatedReason.value = null
+    // Block E3 (bo4): a fresh round (or match) begins — clear the previous round's flash and the
+    // between-rounds break; the snapshot that follows carries the up-to-date series scoreboard.
+    breakInfo.value = null
+    roundOverInfo.value = null
+    if (p.round != null && seriesState.value) {
+      seriesState.value = { ...seriesState.value, round: p.round }
+    }
     resetMatchLocal()
     match.value = p
     writeJson(MATCH_KEY, {
@@ -851,6 +897,7 @@ let rejectedSteps = new Set<number>()
     connected, room, myId, lastError, lastEvent, match, matchOverInfo, mpGameState, shadows,
     dropNotice, myOverCause, invalidMoveSeen, resyncCount, lockRejected, lostRoomCode, connTest, connTestRunning, startConnTest,
     myEliminatedReason,
+    seriesState, roundOverInfo, breakInfo,
     roomList, lobbyError, loadRooms, startLobbyPolling, stopLobbyPolling,
     me, inMatch, serverNow,
     ensureConnected, createRoom, joinRoom, setReady, forceStart, sendChat, sendFastPhrase, lastPhrase, surrender, leaveRoom, disconnect,

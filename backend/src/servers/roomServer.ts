@@ -21,7 +21,7 @@ import {
   PieceLockPayload, PieceType, ConnTestPayload, ConnTestAckPayload, ConnTransportStats, MpErrorPayload,
   ClientInfoPayload, PieceTrace, ClientDiagPayload, PIECE_SHAPES, GAME_CONFIG,
   normalizeRoomCode, normalizePlayerName,
-  LeagueType, TargetingMode, RoomListItem, EliminationReason,
+  LeagueType, TargetingMode, RoomListItem, EliminationReason, RoundOverReason, RoomSeriesState,
 } from '@neon-tetris/shared'
 import { RateLimiter } from '../middleware/rate-limit'
 import { MP_CONFIG } from '../config/mpConfig'
@@ -91,6 +91,16 @@ interface Room {
   forceStartArmed: boolean
   /** Block E: timer that arms `forceStartArmed`; cleared whenever the room stops being "full+stuck". */
   readyCheckTimer: ReturnType<typeof setTimeout> | null
+  /** Block E3 (bo4): the round in progress (1-based); 0 for single-round leagues. */
+  round: number
+  /** Block E3 (bo4): rounds won per playerId across the series. */
+  seriesWins: Map<string, number>
+  /** Block E3 (bo4): certified lines summed across rounds, per playerId (the series tie-break). */
+  seriesLines: Map<string, number>
+  /** Block E3 (bo4): true while the between-rounds break runs (gameplay is frozen). */
+  betweenRounds: boolean
+  /** Block E3 (bo4): timer that starts the next round once the break elapses. */
+  breakTimer: ReturnType<typeof setTimeout> | null
 }
 
 export interface RoomServerOptions {
@@ -284,8 +294,9 @@ export class RoomServer {
       }
     }
     const name = normalizePlayerName(payload?.name)
-    // Per-league defaults: shortlist is the 4-player FFA room (GDD §3.1), everything else is 1v1.
-    const defaultMax = league === 'shortlist' ? 4 : MP_CONFIG.defaultMaxPlayers
+    // Per-league defaults: shortlist and bo4 are the 4-player rooms (GDD §3.1; bo4 also runs 1v1),
+    // everything else is 1v1. A bo4 room still starts from the 2-player minimum.
+    const defaultMax = league === 'shortlist' || league === 'bo4' ? 4 : MP_CONFIG.defaultMaxPlayers
     const maxPlayers = clampInt(payload?.maxPlayers, defaultMax, 2, MP_CONFIG.maxPlayersCap)
     const code = this.generateCode()
     const room: Room = {
@@ -297,6 +308,11 @@ export class RoomServer {
       eliminated: new Set(),
       forceStartArmed: false,
       readyCheckTimer: null,
+      round: 0,
+      seriesWins: new Map(),
+      seriesLines: new Map(),
+      betweenRounds: false,
+      breakTimer: null,
     }
     const slot = this.addPlayer(room, ws, name, true, this.clientStamp(payload?.client), sanitizeProfileId(payload?.profileId))
     this.rooms.set(code, room)
@@ -580,6 +596,8 @@ export class RoomServer {
       this.sendError(ws, MpErrorCode.BadPhase, 'No match is running')
       return
     }
+    // Block E3 (bo4): between rounds no board is running — a stale frame is dropped silently.
+    if (room.betweenRounds) return
     // Block E: reports from a seat that is already out are dropped silently — its engine is dead,
     // any frame arriving now is stale (a dropped socket, a racing tab).
     const existing = this.matchStates.get(room.code)
@@ -811,10 +829,18 @@ export class RoomServer {
    */
   private maybeStart(room: Room, force = false): boolean {
     if (room.phase !== 'lobby') return false
-    // Block E staging: bo4 rounds arrive with stage E3; shortlist (4-player FFA) starts from E2 on.
-    if (room.league === 'bo4') return false
     if (room.players.length < MP_CONFIG.minPlayersToStart) return false
     if (force ? room.players.some((p) => !p.connected) : room.players.some((p) => !p.ready || !p.connected)) return false
+
+    // Block E3 (bo4, GDD §3.1): the series begins — a fresh round-1 seed, and `startRound` owns
+    // every round from here on (rounds, breaks, the series score). Single-round leagues fall through.
+    if (room.league === 'bo4') {
+      room.round = 0
+      room.seriesWins.clear()
+      room.seriesLines.clear()
+      room.betweenRounds = false
+      return this.startRound(room)
+    }
 
     const seed = this.seedFn() // uint32 per GDD §2.2
     const startTime = this.now() + MP_CONFIG.startDelayMs
@@ -872,6 +898,217 @@ export class RoomServer {
   }
 
   /**
+   * Block E3 (bo4, GDD §3.1): begin one round of the series — a fresh-seed mini-match
+   * (shortlist-style) on the league's 90 s clock. Round 1 is called from maybeStart; later rounds
+   * from the between-rounds break timer. Each round gets its own match-log file (independently
+   * replayable) and its own `game_start` carrying the round number.
+   */
+  private startRound(room: Room): boolean {
+    const seed = this.seedFn() // uint32 per GDD §2.2 — a NEW seed every round (GDD §3.1)
+    const startTime = this.now() + MP_CONFIG.startDelayMs
+    room.phase = 'playing'
+    room.betweenRounds = false
+    room.eliminated.clear() // every round is a clean slate: all seats start alive
+    this.clearReadyCheck(room)
+    room.round += 1
+    for (const p of room.players) p.reportedLines = 0 // per-round counters feed the time-limit ranking
+    this.matchStates.set(room.code, new MatchState(
+      room.players.map((p) => p.id), seed, this.now, undefined, true, room.targeting,
+    ))
+    this.clearResync(room) // each round gets a fresh resync budget
+    this.matchLog.startMatch({
+      code: room.code,
+      seed,
+      startTime,
+      players: room.players.map((p) => ({
+        playerId: p.id,
+        name: p.name,
+        playerIndex: p.playerIndex,
+        ...(p.client?.app ? { client: p.client.app } : {}),
+      })),
+      // Правила раунда пишутся рядом с ним: лига/таргетинг нужны офлайн-реплею, номер раунда —
+      // чтобы файл серии читался по порядку, а seed каждого раунда свой (GDD §3.1).
+      config: {
+        version: RUNTIME_VERSION,
+        boot: BOOT_ID,
+        board: { width: GAME_CONFIG.boardWidth, height: GAME_CONFIG.boardHeight },
+        league: room.league,
+        targeting: room.targeting,
+        round: room.round,
+        mp: { ...MP_CONFIG },
+        balance: { ...MP_BALANCE } as Record<string, unknown>,
+      },
+    })
+    // The round runs the shortlist clock; the timer ends the *round* (endRound), not the match.
+    const limitSec = MP_CONFIG.bo4RoundTimeLimitSec
+    const limitTimer = setTimeout(() => {
+      this.timeLimitTimers.delete(room.code)
+      if (room.phase !== 'playing' || room.betweenRounds || !this.rooms.has(room.code)) return
+      this.endRound(room, this.topScorer(room), 'survival')
+    }, limitSec * 1000)
+    limitTimer.unref?.()
+    this.timeLimitTimers.set(room.code, limitTimer)
+    for (const p of room.players) {
+      if (!p.ws) continue
+      this.send(p.ws, {
+        type: ServerMsgType.GameStart,
+        payload: { seed, startTime, playerIndex: p.playerIndex, league: room.league, timeLimitSec: limitSec, round: room.round },
+      })
+    }
+    this.matchLog.event(room.code, 'round_start', undefined, { round: room.round, seed })
+    this.broadcastSnapshot(room)
+    return true
+  }
+
+  /**
+   * Block E3 (bo4): one round ended — the last seat standing (`last_standing`) or the clock ran out
+   * (`survival`, top scorer wins). The round winner takes +1 series win; every seat's certified lines
+   * for the round are added to the series total (the tie-break). If the series is not decided, a short
+   * break follows and the next round starts on a fresh seed.
+   */
+  private endRound(room: Room, winner: PlayerSlot | null, reason: RoundOverReason): void {
+    if (room.phase !== 'playing' || room.betweenRounds) return
+    const timer = this.timeLimitTimers.get(room.code)
+    if (timer) {
+      clearTimeout(timer)
+      this.timeLimitTimers.delete(room.code)
+    }
+    const state = this.matchStates.get(room.code)
+    if (winner) room.seriesWins.set(winner.id, (room.seriesWins.get(winner.id) ?? 0) + 1)
+    for (const p of room.players) {
+      const lines = state?.certifiedLines(p.id) ?? p.reportedLines
+      room.seriesLines.set(p.id, (room.seriesLines.get(p.id) ?? 0) + lines)
+    }
+    const wins = this.seriesWinsMap(room)
+    const lines = this.seriesLinesMap(room)
+    this.matchLog.event(room.code, 'round_over', winner?.id, {
+      round: room.round, winnerId: winner?.id ?? null, reason, wins, lines,
+    })
+    this.broadcast(room, null, {
+      type: ServerMsgType.RoundOver,
+      payload: { round: room.round, winnerId: winner?.id ?? null, reason, wins, lines },
+    })
+    // Series decided? First to `bo4WinsNeeded` round wins, or the last allowed round has been played.
+    const reached = [...room.seriesWins.values()].some((w) => w >= MP_CONFIG.bo4WinsNeeded)
+    if (reached || room.round >= MP_CONFIG.bo4MaxRounds) {
+      this.endSeries(room)
+      return
+    }
+    // Series continues: close this round's log file, run the break, then the next round on a new seed.
+    this.matchLog.close(room.code, { reason, detail: `round_${room.round}`, winnerId: winner?.id ?? null })
+    room.betweenRounds = true
+    const nextRoundAt = this.now() + MP_CONFIG.bo4BreakMs
+    this.broadcast(room, null, {
+      type: ServerMsgType.BreakStart,
+      payload: { round: room.round, nextRound: room.round + 1, nextRoundAt, wins, lines },
+    })
+    this.broadcastSnapshot(room)
+    const breakTimer = setTimeout(() => {
+      room.breakTimer = null
+      if (room.phase !== 'playing' || !this.rooms.has(room.code)) return
+      this.startRound(room)
+    }, MP_CONFIG.bo4BreakMs)
+    breakTimer.unref?.()
+    room.breakTimer = breakTimer
+  }
+
+  /**
+   * Block E3 (bo4): the series is decided — first to `bo4WinsNeeded` or the last round played. The
+   * winner has the most round wins; a tie breaks on total lines, and a full tie is a draw (null).
+   * The final `match_over` carries the series standings (wins + total lines per seat).
+   */
+  private endSeries(room: Room): void {
+    if (room.phase === 'over') return
+    room.phase = 'over'
+    this.matchStates.delete(room.code) // the series is over: its boards are done
+    if (room.breakTimer) {
+      clearTimeout(room.breakTimer)
+      room.breakTimer = null
+    }
+    const timer = this.timeLimitTimers.get(room.code)
+    if (timer) {
+      clearTimeout(timer)
+      this.timeLimitTimers.delete(room.code)
+    }
+    const winner = this.seriesWinner(room)
+    const results = this.seriesResults(room)
+    this.matchLog.event(room.code, 'series_over', winner?.id, {
+      rounds: room.round,
+      winnerId: winner?.id ?? null,
+      results: results.map((r) => ({ playerId: r.playerId, wins: r.wins ?? 0, lines: r.lines })),
+    })
+    this.matchLog.event(room.code, 'match_over', winner?.id, {
+      reason: 'points' as MatchOverReason,
+      winnerId: winner?.id ?? null,
+      rounds: room.round,
+      results,
+    })
+    for (const p of room.players) {
+      if (!p.ws) continue
+      this.send(p.ws, {
+        type: ServerMsgType.MatchOver,
+        payload: { reason: 'points' as MatchOverReason, winnerId: winner?.id ?? null, results },
+      })
+    }
+    this.matchLog.close(room.code, { reason: 'points', winnerId: winner?.id ?? null })
+    this.broadcastSnapshot(room)
+  }
+
+  /** Block E3 (bo4): series winner — most round wins, tie-break total lines; a full tie is a draw. */
+  private seriesWinner(room: Room): PlayerSlot | null {
+    let best: PlayerSlot | null = null
+    let bestWins = -1
+    let bestLines = -1
+    for (const p of room.players) {
+      const w = room.seriesWins.get(p.id) ?? 0
+      const l = room.seriesLines.get(p.id) ?? 0
+      if (w > bestWins || (w === bestWins && l > bestLines)) {
+        best = p
+        bestWins = w
+        bestLines = l
+      }
+    }
+    if (!best) return null
+    // A genuine tie (same wins AND same total lines as the leader) is a draw: no winner.
+    const tied = room.players.filter(
+      (p) => (room.seriesWins.get(p.id) ?? 0) === bestWins && (room.seriesLines.get(p.id) ?? 0) === bestLines,
+    )
+    return tied.length === 1 ? best : null
+  }
+
+  /** Block E3 (bo4): series standings — wins desc, then total lines desc. */
+  private seriesResults(room: Room): MatchResult[] {
+    const rows = room.players.map((p) => ({
+      p,
+      wins: room.seriesWins.get(p.id) ?? 0,
+      lines: room.seriesLines.get(p.id) ?? 0,
+    }))
+    rows.sort((a, b) => (b.wins !== a.wins ? b.wins - a.wins : b.lines - a.lines))
+    return rows.map((r, i) => ({
+      playerId: r.p.id,
+      name: r.p.name,
+      placement: i + 1,
+      score: 0,
+      lines: r.lines,
+      wins: r.wins,
+    }))
+  }
+
+  /** Block E3 (bo4): plain wins-per-player objects for the wire and the snapshot. */
+  private seriesWinsMap(room: Room): Record<string, number> {
+    const out: Record<string, number> = {}
+    for (const p of room.players) out[p.id] = room.seriesWins.get(p.id) ?? 0
+    return out
+  }
+
+  /** Block E3 (bo4): plain total-lines-per-player objects for the wire and the snapshot. */
+  private seriesLinesMap(room: Room): Record<string, number> {
+    const out: Record<string, number> = {}
+    for (const p of room.players) out[p.id] = room.seriesLines.get(p.id) ?? 0
+    return out
+  }
+
+  /**
    * Block E (GDD §3.3): arm the force-start window once a lobby room is *full* and somebody still
    * has not readied up. Any change to the roster or to readiness re-evaluates it; the window dies
    * with the room becoming un-full or fully ready.
@@ -922,7 +1159,9 @@ export class RoomServer {
     const now = this.now()
     for (const [code, state] of this.matchStates) {
       const room = this.rooms.get(code)
-      if (!room || room.phase !== 'playing') continue
+      // Block E3 (bo4): between rounds the previous round's board is frozen — no attacks fire, no
+      // garbage is delivered until the next round starts.
+      if (!room || room.phase !== 'playing' || room.betweenRounds) continue
       // Block E (GDD §1.3): `top`/`random` attacks choose their victim *now*, at fire time — the
       // survival ranking may have moved since the lock. Resolved rows are logged as
       // `garbage_scheduled` here (the victim only exists at this moment), exactly the shape the
@@ -1020,7 +1259,9 @@ export class RoomServer {
    * survivors keep playing — until one seat remains, and then it is `last_standing`.
    */
   private eliminateSeat(room: Room, slot: PlayerSlot, reason: EliminationReason): void {
-    if (room.phase !== 'playing' || room.eliminated.has(slot.id)) return
+    // A break is not a running round: nothing is eliminated between bo4 rounds (the seat simply
+    // carries into the next round, or reconnects).
+    if (room.phase !== 'playing' || room.betweenRounds || room.eliminated.has(slot.id)) return
     const state = this.matchStates.get(room.code)
     if (state) {
       const { cancelledArrivals, cancelledAttacks } = state.eliminatePlayer(slot.id)
@@ -1044,16 +1285,31 @@ export class RoomServer {
       payload: { playerId: slot.id, name: slot.name, reason, survivors },
     })
     this.broadcastSnapshot(room)
-    // The match ends the moment one seat is left in it (nobody left → an honest draw).
+    // The round (and, in single-round leagues, the match) ends the moment one seat is left in it.
     if (survivors.length <= 1) {
       const winnerSlot = survivors.length === 1 ? room.players.find((p) => p.id === survivors[0]) ?? null : null
-      this.matchOver(room, 'last_standing', winnerSlot)
+      if (room.league === 'bo4') {
+        // Block E3: in a series the last seat standing wins the *round*, not the match — the series
+        // score decides the match (endRound → endSeries).
+        this.endRound(room, winnerSlot, 'last_standing')
+      } else {
+        this.matchOver(room, 'last_standing', winnerSlot)
+      }
     }
   }
 
   private reopenLobby(room: Room): void {
     room.phase = 'lobby'
     room.eliminated.clear() // a rematch is a clean slate
+    // Block E3 (bo4): a rematch is a brand-new series — round 1, an empty scoreboard, no break running.
+    room.round = 0
+    room.seriesWins.clear()
+    room.seriesLines.clear()
+    room.betweenRounds = false
+    if (room.breakTimer) {
+      clearTimeout(room.breakTimer)
+      room.breakTimer = null
+    }
     for (const p of room.players) {
       p.ready = false
       p.reportedLines = 0
@@ -1257,6 +1513,18 @@ export class RoomServer {
       targeting: room.targeting,
       locked: room.password !== null,
       canForceStart: room.forceStartArmed,
+      // Block E3 (bo4): the live series scoreboard, so a rejoining client can rebuild it mid-series.
+      ...(room.league === 'bo4' && room.round > 0
+        ? {
+          series: {
+            round: room.round,
+            wins: this.seriesWinsMap(room),
+            lines: this.seriesLinesMap(room),
+            winsNeeded: MP_CONFIG.bo4WinsNeeded,
+            maxRounds: MP_CONFIG.bo4MaxRounds,
+          } satisfies RoomSeriesState,
+        }
+        : {}),
     }
   }
 

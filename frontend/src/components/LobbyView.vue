@@ -11,7 +11,7 @@ import type { LeagueType, TargetingMode } from '@neon-tetris/shared'
 const LEAGUE_TABS: { id: LeagueType; label: string }[] = [
   { id: 'heads_up', label: '⚔️ Heads-up 1×1' },
   { id: 'shortlist', label: '🏆 Shortlist · 4' },
-  { id: 'bo4', label: '🔥 BO4' },
+  { id: 'bo4', label: '🔥 BO4 · до 3 побед' },
 ]
 
 const TARGETING_LABELS: Record<TargetingMode, string> = {
