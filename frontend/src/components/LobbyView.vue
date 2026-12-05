@@ -64,6 +64,11 @@ export default defineComponent({
     const profileTier = computed(() => tierForMmr(profileMmr.value))
     const profileLevel = computed(() => mp.myProfile?.level ?? 1)
     const profileGames = computed(() => mp.myProfile?.gamesPlayed ?? 0)
+    // Block H (I1): lifetime stats line — PC, attacks sent/nullified, best certified score.
+    const profilePC = computed(() => mp.myProfile?.perfectClears ?? 0)
+    const profileAttacksSent = computed(() => mp.myProfile?.totalAttacksSent ?? 0)
+    const profileAttacksNullified = computed(() => mp.myProfile?.totalAttacksNullified ?? 0)
+    const profileBestScore = computed(() => mp.myProfile?.bestScore ?? 0)
 
     // Block F: the quick-match button searches the queue of the active league (§4).
     const activeLeagueLabel = computed(
@@ -145,7 +150,7 @@ export default defineComponent({
       mp, activeLeague, leagueTabs: LEAGUE_TABS, targetingLabels: TARGETING_LABELS, phaseLabels: PHASE_LABELS,
       codeDraft, codePassword, passwordPromptFor, cardPasswords, spectatePasswordFor,
       showCreate, createName, createTargeting, createPassword, createError,
-      profileMmr, profileTier, profileLevel, profileGames, activeLeagueLabel,
+      profileMmr, profileTier, profileLevel, profileGames, profilePC, profileAttacksSent, profileAttacksNullified, profileBestScore, activeLeagueLabel,
       selectLeague, joinByCode, joinCard, joinCardWithPassword, spectateCard, spectateCardWithPassword, openCreate, submitCreate, goMenu,
       quickMatch,
     }
@@ -165,6 +170,14 @@ export default defineComponent({
       <span class="profile-level" data-testid="lobby-profile-level">Ур. {{ profileLevel }}</span>
       <span class="profile-mmr" data-testid="lobby-profile-mmr">MMR {{ profileMmr }}</span>
       <span v-if="profileGames" class="profile-games" data-testid="lobby-profile-games">Игр: {{ profileGames }}</span>
+    </div>
+
+    <!-- Block H (I1): lifetime stats (PC / attacks / record). Hidden before the first profile
+         fetch and for seats without a profile (unrated) — owner decision 7 of docs/PLAN_BLOCK_H.md. -->
+    <div v-if="mp.myProfile" class="lobby-profile-stats" data-testid="lobby-profile-stats">
+      <span>PC {{ profilePC }}</span>
+      <span>атаки {{ profileAttacksSent }}/{{ profileAttacksNullified }}</span>
+      <span>рекорд {{ profileBestScore }}</span>
     </div>
 
     <div v-if="mp.lostRoomCode" class="mp-error mp-error-lost" data-testid="mp-lost-room">
@@ -438,6 +451,16 @@ export default defineComponent({
 .lobby-profile .profile-level { color: #8fd6ff; }
 .lobby-profile .profile-mmr { color: #b9a6ff; font-variant-numeric: tabular-nums; }
 .lobby-profile .profile-games { color: #8aa; }
+.lobby-profile-stats {
+  display: flex;
+  gap: 14px;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #8aa;
+  margin-top: 4px;
+}
 .mp-hint { text-align: center; color: #8aa; }
 .league-tabs { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
 .league-tab {

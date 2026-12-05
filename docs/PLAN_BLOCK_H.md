@@ -129,7 +129,7 @@
 - Гейты: полный прогон — backend jest, frontend jest, tsc, vue-tsc, build, playwright. ✅ (backend 264, frontend 310, tsc 0, vue-tsc 0, build 0, playwright 67/67).
 - PR `dev/block-h` → develop (мердж — только владельцем). ✅ PR #5.
 
-### I1 — UI профиля и скора (frontend, после мерджа H) — ~110 строк + ~4 теста
+### I1 — UI профиля и скора (frontend, после мерджа H) — ~110 строк + ~4 теста ✅ (2026-12-05)
 
 - `MultiplayerGameView.vue` (~398–401): строка «Score {{ score }}» в оверлее результата
   (рядом с MMR/EXP; для не-рейтинговых сидов скор всё равно виден — он из match_over).
@@ -142,6 +142,13 @@
 - Гейты: frontend jest, `vue-tsc`, `npm.cmd run build`, playwright (полный).
 - Ветка `dev/block-i` от обновлённого develop; PR → develop; доки (README/§8 — строка про UI)
   в этом же PR.
+
+**Решения по ходу I1 (для ревью):**
+- `LobbyView.vue` — не `<script setup>`, а `defineComponent` с явным `setup()` и return-объектом:
+  новые computed обязательно добавлять в `return` (vue-tsc ловит: TS2339 в шаблоне). В
+  `MultiplayerGameView.vue` возвращение уже добавлено сразу — там ошибок не было.
+- Компонентных тестов на LobbyView/оверлей в frontend jest нет (проверено) — новые не заводили
+  (план это допускал); покрытие — vue-tsc + E2E 67 (ничего не зацепилось).
 
 ---
 

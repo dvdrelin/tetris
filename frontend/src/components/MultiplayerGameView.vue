@@ -135,6 +135,8 @@ export default defineComponent({
     )
     /** The rating delta for my row — absent when the seat has no profile (unrated). */
     const myRating = computed(() => myResult.value?.rating ?? null)
+    // Block H (§1): the seat's certified match score — present in every verdict, rated or not.
+    const myMatchScore = computed(() => myResult.value?.score ?? 0)
 
     // ----- block E: match clock, elimination and the always-visible survival ranking -----
     /** True once this seat has been taken out of the running match (shortlist/bo4). */
@@ -326,7 +328,7 @@ export default defineComponent({
       mp, ownCanvas, countdown, opponents, surrenderClick, emit, GAME_CONFIG, OPP_CELL,
       QUICK_PHRASES, quick, quickReadyAt, phraseToast,
       overReasonText, dropCountdown, connectionLost,
-      myResult, myRating,
+      myResult, myRating, myMatchScore,
       iAmEliminated, matchTimerText, standings,
       roundText, breakCountdown, roundOverText, seriesRows,
     }
@@ -392,6 +394,8 @@ export default defineComponent({
           <span v-if="r.wins !== undefined" class="over-wins">{{ r.wins }} поб.</span>
           <span class="over-lines">{{ r.lines }} лин.</span>
         </div>
+        <!-- Block H (§1): the seat's certified match score (MatchResult.score) — always in the verdict. -->
+        <div class="over-score" data-testid="mp-over-score">Очки: {{ myMatchScore }}</div>
         <!-- Block E5: this seat's rating delta (absent when unrated or spectating). -->
         <div v-if="myRating" class="over-rating" data-testid="mp-over-rating">
           <div class="over-rating-mmr" data-testid="mp-over-mmr">
@@ -575,6 +579,7 @@ export default defineComponent({
 .over-place { color: #ffe600; font-weight: 700; }
 .over-wins { color: #00f5ff; margin-left: 6px; font-weight: 700; }
 .over-lines { color: #8aa; margin-left: 6px; }
+.over-score { color: #ffd479; font-weight: 600; margin: 6px 0 2px; font-variant-numeric: tabular-nums; }
 .over-rating {
   margin-top: 8px;
   padding-top: 8px;
