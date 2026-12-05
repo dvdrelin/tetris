@@ -99,6 +99,11 @@ interface Room {
    * bo4 marks span the whole series (owner decision 3, docs/PLAN_BLOCK_G.md).
    */
   disconnectedSeats: Set<string>
+  /** Block AFK (07_AFK_DETECTION, Q2): seats issued an AFK warning in the running series — sticky
+   *  until series start/rematch; the next timeout eliminates the seat (reason 'afk'). */
+  afkWarnedSeats: Set<string>
+  /** Block AFK: per-seat idle timers of the running round (reset on every accepted piece_lock). */
+  afkTimers: Map<string, ReturnType<typeof setTimeout>>
   /** Block G: per-seat bo4 series totals (PC / sent / nullified) — the series is rated once. */
   seriesStats: Map<string, ParticipantMatchStats>
   /** Block E (GDD §3.3): the room is full and the ready-check window has lapsed — host may force. */
@@ -155,6 +160,8 @@ interface PendingMatch {
 export interface RoomServerOptions {
   now?: () => number
   graceMs?: number
+  /** Block AFK (07_AFK_DETECTION): idle tolerance per seat in a running round. Default: MP_CONFIG. */
+  afkTimeoutMs?: number
   /** Match-seed source. Injectable so an integration test can replay a known bag; default: uint32 CSPRNG. */
   seed?: () => number
   /** Where the match-by-match JSONL diagnostics go. Default: a disabled store (tests stay silent). */
@@ -227,11 +234,14 @@ export class RoomServer {
   /** Block F: profileId → the pending match its player is confirming. */
   private pendingMatches = new Map<string, PendingMatch>()
   /** Block F: the pre-match confirmation window (ms). */
+  /** Block AFK: the idle tolerance actually in force (injectable so tests run without it). */
+  private readonly afkTimeoutMs: number
   private readonly matchConfirmMs: number
 
   constructor(options: RoomServerOptions = {}) {
     this.now = options.now ?? (() => Date.now())
     this.graceMs = options.graceMs ?? MP_CONFIG.rejoinGraceMs
+    this.afkTimeoutMs = options.afkTimeoutMs ?? MP_CONFIG.afkTimeoutMs
     this.readyCheckTimeoutMs = options.readyCheckTimeoutMs ?? MP_CONFIG.readyCheckTimeoutMs
     this.seedFn = options.seed ?? (() => randomInt(0, 2 ** 32)) // uint32 per GDD §2.2
     this.matchLog = options.matchLog ?? new MatchLogStore({ enabled: false })
@@ -399,6 +409,8 @@ export class RoomServer {
       password: payload?.password ? String(payload.password) : null,
       eliminated: new Set(),
       disconnectedSeats: new Set(),
+      afkWarnedSeats: new Set(),
+      afkTimers: new Map(),
       seriesStats: new Map(),
       forceStartArmed: false,
       readyCheckTimer: null,
@@ -577,6 +589,7 @@ export class RoomServer {
     if (stamped) slot.client = stamped
     slot.ws = ws
     slot.connected = true
+    this.armAfkTimer(room, slot) // block AFK: a rejoined seat gets a fresh tolerance
     this.socketToPlayer.set(ws, { code: room.code, playerId: slot.id })
     slot.token = randomUUID() // rotate: the old token never works twice
     this.send(ws, {
@@ -824,6 +837,7 @@ export class RoomServer {
       return
     }
     const state = this.matchStates.get(room.code)
+    this.resetAfkTimer(room, slot.id) // block AFK: a well-formed lock proves the seat is alive
     let appliedGarbage: number[][][] = []
     if (state) {
       const verdict = state.applyLock(slot.id, lock)
@@ -1046,6 +1060,8 @@ export class RoomServer {
       // Block G: a new series starts clean — stale disconnect marks from a previous series must
       // not penalise this one. (Rounds do NOT clear this: a bo4 mark spans the whole series.)
       room.disconnectedSeats.clear()
+      room.afkWarnedSeats.clear() // block AFK: the series re-warns before eliminating
+      this.clearAllAfkTimers(room) // block AFK (startRound arms the round-1 timers)
       return this.startRound(room)
     }
 
@@ -1054,6 +1070,7 @@ export class RoomServer {
     room.phase = 'playing'
     room.eliminated.clear() // a rematch is a clean slate: nobody is out before the first line clears
     room.disconnectedSeats.clear() // block G: the new match starts without stale penalty marks
+    this.armAfkTimers(room) // block AFK: idle timers start with the match (the 2 s countdown rides inside the tolerance)
     room.aliveMsBySeat.clear() // block H: survival time and caused eliminations are per match
     room.eliminationsCaused.clear() // block H
     this.clearReadyCheck(room) // the force-start window belongs to the lobby, not to the match
@@ -1133,6 +1150,7 @@ export class RoomServer {
     room.eliminated.clear() // every round is a clean slate: all seats start alive
     room.aliveMsBySeat.clear() // block H: survival time and caused eliminations are per-round
     room.eliminationsCaused.clear() // block H (they roll into seriesScores at endRound)
+    this.armAfkTimers(room) // block AFK: a fresh tolerance per round (warned marks persist across the series)
     this.clearReadyCheck(room)
     room.round += 1
     for (const p of room.players) p.reportedLines = 0 // per-round counters feed the time-limit ranking
@@ -1202,6 +1220,7 @@ export class RoomServer {
    */
   private endRound(room: Room, winner: PlayerSlot | null, reason: RoundOverReason): void {
     if (room.phase !== 'playing' || room.betweenRounds) return
+    this.clearAllAfkTimers(room) // block AFK: the break (or the verdict) freezes idle detection
     const timer = this.timeLimitTimers.get(room.code)
     if (timer) {
       clearTimeout(timer)
@@ -1540,6 +1559,7 @@ export class RoomServer {
     const state = this.matchStates.get(room.code)
     this.matchStates.delete(room.code)
     this.clearResync(room)
+    this.clearAllAfkTimers(room) // block AFK: the match is over — no idle clocks left running
     const limitTimer = this.timeLimitTimers.get(room.code)
     if (limitTimer) {
       clearTimeout(limitTimer)
@@ -1644,6 +1664,7 @@ export class RoomServer {
         this.matchLog.event(room.code, 'garbage_cancelled', c.attackerId, { by: 'eliminated', count: c.rows.length, rows: c.rows })
       }
     }
+    this.clearAfkTimer(room, slot.id) // block AFK: an out seat has no idle timer
     room.eliminated.add(slot.id)
     // Block H (§1.1): bank the survival time of the seat that is going out now; survivors bank
     // their tail at the verdict (matchOver / endRound).
@@ -1653,7 +1674,8 @@ export class RoomServer {
     // Block G: losing the connection (grace-expired drop, or a reload that cost the seat its
     // board) marks the seat for the P5 early-exit penalty at rating time. Voluntary exits,
     // surrenders, topouts and anticheat forfeits do NOT mark (owner decision 1, PLAN_BLOCK_G).
-    if (reason === 'disconnect' || reason === 'reload') room.disconnectedSeats.add(slot.id)
+    // Block AFK (Q3): an idle elimination carries the same P5 mark as a connection loss.
+    if (reason === 'disconnect' || reason === 'reload' || reason === 'afk') room.disconnectedSeats.add(slot.id)
     // Block H (§1.1, decision 2): a top-out caused by garbage credits +20 to the last attacker
     // behind the victim's queue. Surrenders, forfeits and anticheat losses attribute nobody.
     if (reason === 'topout' && state) {
@@ -1692,6 +1714,8 @@ export class RoomServer {
     room.eliminated.clear() // a rematch is a clean slate
     // Block E3 (bo4): a rematch is a brand-new series — round 1, an empty scoreboard, no break running.
     room.disconnectedSeats.clear() // block G: a rematch is a clean slate for the penalty marks too
+    room.afkWarnedSeats.clear() // block AFK: a rematch re-warns before eliminating
+    this.clearAllAfkTimers(room) // block AFK
     room.round = 0
     room.seriesWins.clear()
     room.seriesLines.clear()
@@ -1964,6 +1988,8 @@ export class RoomServer {
       password: null,
       eliminated: new Set(),
       disconnectedSeats: new Set(),
+      afkWarnedSeats: new Set(),
+      afkTimers: new Map(),
       seriesStats: new Map(),
       forceStartArmed: false,
       readyCheckTimer: null,
@@ -2103,10 +2129,71 @@ export class RoomServer {
       this.finalizeDisconnect(room, slot, 'disconnect_timeout')
       return
     }
+    this.clearAfkTimer(room, slot.id) // block AFK: a dropped seat is on the grace path, not idle
     slot.graceTimer = setTimeout(() => {
       slot.graceTimer = null
       if (!slot.connected) this.finalizeDisconnect(room, slot, 'disconnect_timeout')
     }, this.graceMs)
+  }
+
+  // ====== Block AFK (design.game/07_AFK_DETECTION.md): idle detection in a running round ======
+
+  /** Arm the idle timer for every seat of a running match/round (a fresh tolerance each round). */
+  private armAfkTimers(room: Room): void {
+    for (const p of room.players) this.armAfkTimer(room, p)
+  }
+
+  /**
+   * Arm (or re-arm) one seat's idle timer: after MP_CONFIG.afkTimeoutMs without a well-formed
+   * piece_lock the seat gets a warning; the next timeout eliminates it (reason 'afk', P5 like a
+   * disconnect — owner decisions Q2/Q3). No-op outside a running round: lobby, bo4 break and
+   * eliminated seats have no idle clock.
+   */
+  private armAfkTimer(room: Room, slot: PlayerSlot): void {
+    if (room.phase !== 'playing' || room.betweenRounds || room.eliminated.has(slot.id)) return
+    this.clearAfkTimer(room, slot.id)
+    const timer = setTimeout(() => {
+      room.afkTimers.delete(slot.id)
+      this.onAfkTimeout(room, slot.id)
+    }, this.afkTimeoutMs)
+    timer.unref?.() // same rule as the other room timers: never hold the event loop open
+    room.afkTimers.set(slot.id, timer)
+  }
+
+  private clearAfkTimer(room: Room, playerId: string): void {
+    const timer = room.afkTimers.get(playerId)
+    if (timer) {
+      clearTimeout(timer)
+      room.afkTimers.delete(playerId)
+    }
+  }
+
+  private clearAllAfkTimers(room: Room): void {
+    for (const id of [...room.afkTimers.keys()]) this.clearAfkTimer(room, id)
+  }
+
+  /** A well-formed lock proves the seat is alive: restart its tolerance window. */
+  private resetAfkTimer(room: Room, playerId: string): void {
+    const slot = room.players.find((p) => p.id === playerId)
+    if (slot) this.armAfkTimer(room, slot)
+  }
+
+  /** Idle timeout fired: warn once (the mark is sticky for the series), then eliminate. */
+  private onAfkTimeout(room: Room, playerId: string): void {
+    const slot = room.players.find((p) => p.id === playerId)
+    if (!slot || room.phase !== 'playing' || room.betweenRounds || room.eliminated.has(playerId)) return
+    if (!room.afkWarnedSeats.has(playerId)) {
+      room.afkWarnedSeats.add(playerId)
+      this.send(slot.ws, {
+        type: ServerMsgType.AfkWarning,
+        payload: { playerId, secondsLeft: Math.round(this.afkTimeoutMs / 1000) },
+      })
+      this.matchLog.event(room.code, 'afk_warning', playerId, { timeoutMs: this.afkTimeoutMs })
+      this.armAfkTimer(room, slot) // second window: the warning is spent, the next timeout eliminates
+      return
+    }
+    this.matchLog.event(room.code, 'afk_elimination', playerId, { timeoutMs: this.afkTimeoutMs })
+    this.eliminateSeat(room, slot, 'afk')
   }
 
   private finalizeDisconnect(room: Room, slot: PlayerSlot, reason: 'left' | 'disconnect_timeout'): void {
@@ -2139,6 +2226,7 @@ export class RoomServer {
 
   private removePlayer(room: Room, slot: PlayerSlot, reason: 'left' | 'disconnect_timeout'): void {
     const at = room.players.indexOf(slot)
+    this.clearAfkTimer(room, slot.id) // block AFK: a removed seat has no idle timer
     if (at >= 0) room.players.splice(at, 1)
     if (slot.graceTimer) {
       clearTimeout(slot.graceTimer)

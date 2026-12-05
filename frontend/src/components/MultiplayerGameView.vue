@@ -375,6 +375,9 @@ export default defineComponent({
         = {{ mp.lockRejected.value }})<span v-if="mp.lockRejected.hint">: {{ mp.lockRejected.hint }}</span>.
         Матч будет закрыт — это ошибка приложения, а не ваша.
       </div>
+      <div v-if="mp.afkWarning && !mp.matchOverInfo && !mp.breakInfo" class="mp-banner mp-banner-warn" data-testid="mp-afk-warning">
+        AFK: {{ mp.afkWarning.secondsLeft }} с без действий — иначе место выбывает
+      </div>
       <div v-if="iAmEliminated && !mp.matchOverInfo && !mp.breakInfo" class="mp-banner mp-banner-warn" data-testid="mp-eliminated">
         Вы выбыли из матча — остальные доигрывают, ждём его конца
       </div>

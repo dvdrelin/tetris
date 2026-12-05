@@ -11,7 +11,7 @@ import {
   PieceType, PIECE_SHAPES, buildPiece, BoardManager, GameEngine,
   GarbageAppliedPayload, OpponentDroppedPayload, SurrenderPayload, ConnTestAckPayload,
   RoomListItem, LeagueType, TargetingMode, loadProfileId, EliminationReason, TierId,
-  RoundOverPayload, BreakStartPayload, RoomSeriesState, QueueStatusPayload, MatchFoundPayload,
+  RoundOverPayload, BreakStartPayload, RoomSeriesState, QueueStatusPayload, MatchFoundPayload, AfkWarningPayload,
 } from '@neon-tetris/shared'
 import { GameMode, GameOverReason } from '@neon-tetris/shared/domain/types'
 import { AnyCommand, CommandType } from '@neon-tetris/shared/cqrs/commands'
@@ -182,6 +182,8 @@ export const useMultiplayerStore = defineStore('multiplayer', () => {
    * the others, so the engine stops but the screen stays until the final verdict arrives.
    */
   const myEliminatedReason = ref<EliminationReason | null>(null)
+  /** Block AFK (07_AFK_DETECTION): the server's targeted idle warning — the view shows it while it stands. */
+  const afkWarning = ref<AfkWarningPayload | null>(null)
   /**
    * Block E3 (bo4): the live series scoreboard (rounds won / total lines per seat) plus the series
    * format (`winsNeeded`/`maxRounds`). Seeded from the room snapshot and kept current by
@@ -429,10 +431,17 @@ let rejectedSteps = new Set<number>()
         const p = msg.payload
         if (p.playerId === myId.value) {
           myEliminatedReason.value = p.reason
+          afkWarning.value = null // block AFK: the warning is moot once the seat is out
           stopEngine()
         } else {
           lastEvent.value = `${p.name} выбыл`
         }
+        break
+      }
+      case ServerMsgType.AfkWarning: {
+        // Block AFK: a targeted warning to an idle seat — the view shows it until the seat acts,
+        // the round restarts, or the second timeout puts the seat out.
+        afkWarning.value = msg.payload
         break
       }
       case ServerMsgType.RoundOver: {
@@ -902,6 +911,7 @@ let rejectedSteps = new Set<number>()
     rejectedSteps = new Set()
     lockRejected.value = null
     myEliminatedReason.value = null
+    afkWarning.value = null // block AFK: a fresh round starts with a fresh tolerance
     // Block E3 (bo4): a fresh round (or match) begins — clear the previous round's flash and the
     // between-rounds break; the snapshot that follows carries the up-to-date series scoreboard.
     breakInfo.value = null
@@ -1063,6 +1073,7 @@ let rejectedSteps = new Set<number>()
     lastPhrase.value = null
     dropNotice.value = null
     myEliminatedReason.value = null
+    afkWarning.value = null // block AFK
     mpGameState.value = emptyGameState()
   }
 
@@ -1190,7 +1201,7 @@ let rejectedSteps = new Set<number>()
   return {
     connected, room, myId, lastError, lastEvent, match, matchOverInfo, mpGameState, shadows,
     dropNotice, myOverCause, invalidMoveSeen, resyncCount, lockRejected, lostRoomCode, connTest, connTestRunning, startConnTest,
-    myEliminatedReason,
+    myEliminatedReason, afkWarning,
     seriesState, roundOverInfo, breakInfo,
     roomList, lobbyError, loadRooms, startLobbyPolling, stopLobbyPolling,
     myProfile, fetchProfile,
