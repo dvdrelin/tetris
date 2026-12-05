@@ -20,6 +20,9 @@ const OPP_CELL = 9
 const QUICK_PHRASES = ['Удачи!', 'GG', 'Красиво!', 'Ой!']
 const QUICK_RATE_LIMIT_MS = 3000
 
+/** One row of the block-E survival ranking (GDD §3.2). */
+export interface StandingRow { id: string; name: string; lines: number; eliminated: boolean; me: boolean }
+
 export default defineComponent({
   name: 'MultiplayerGameView',
   emits: ['room'],
@@ -36,7 +39,7 @@ export default defineComponent({
       const seen = new Set(players.map((p) => p.id))
       const extras = Object.keys(mp.shadows)
         .filter((id) => id !== mp.myId && !seen.has(id))
-        .map((id) => ({ id, name: id.slice(0, 8), connected: false }))
+        .map((id) => ({ id, name: id.slice(0, 8), connected: false, eliminated: false }))
       return [...players, ...extras]
         .filter((p) => p.id !== mp.myId)
         .map((p) => ({ player: p, shadow: mp.shadows[p.id] ?? null }))
@@ -104,6 +107,19 @@ export default defineComponent({
           return 'Соперник отключился — техническая победа'
         case 'survival':
           return 'Время матча вышло'
+        case 'last_standing':
+          // Block E (shortlist): the match ends when one seat is left in it.
+          return info.winnerId === mp.myId
+            ? 'Вы последний выживший — победа!'
+            : 'Матч окончен: вы выбыли, победил последний выживший'
+        case 'points': {
+          // Block E3 (bo4): the series is decided by round wins (first to N), tie-break total lines.
+          if (info.winnerId === null) return 'Ничья в серии — равны и победы, и линии'
+          const myResult = info.results.find((r) => r.playerId === mp.myId)
+          const champ = info.results.find((r) => r.playerId === info.winnerId)
+          const score = champ && myResult ? ` (${champ.wins ?? 0}:${myResult.wins ?? 0})` : ''
+          return info.winnerId === mp.myId ? `Победа в серии!${score}` : `Поражение в серии${score}`
+        }
         default:
           return ''
       }
@@ -111,6 +127,85 @@ export default defineComponent({
 
     // We lost the server while the match is still ours to play: say so instead of freezing.
     const connectionLost = computed(() => Boolean(mp.match) && !mp.matchOverInfo && !mp.connected)
+
+    // ----- block E5: this seat's rating delta on the verdict -----
+    /** My own result row; null while spectating (myId is null) or before the verdict lands. */
+    const myResult = computed(() =>
+      mp.matchOverInfo?.results.find((r) => r.playerId === mp.myId) ?? null,
+    )
+    /** The rating delta for my row — absent when the seat has no profile (unrated). */
+    const myRating = computed(() => myResult.value?.rating ?? null)
+
+    // ----- block E: match clock, elimination and the always-visible survival ranking -----
+    /** True once this seat has been taken out of the running match (shortlist/bo4). */
+    const iAmEliminated = computed(() => mp.myEliminatedReason !== null)
+
+    /** Countdown to the league's time limit (heads-up 180 s, shortlist 300 s), mm:ss. */
+    const matchTimerText = computed<string | null>(() => {
+      const m = mp.match
+      if (!m || !m.timeLimitSec || mp.matchOverInfo) return null
+      const remain = Math.max(0, Math.ceil((m.startTime + m.timeLimitSec * 1000 - nowTick.value) / 1000))
+      return `${Math.floor(remain / 60)}:${String(remain % 60).padStart(2, '0')}`
+    })
+
+    /**
+     * The survival ranking (GDD §3.2): everyone still in, most certified lines on top, the
+     * eliminated seats sunk to the bottom. Own lines come from the live engine, the opponents'
+     * from their relayed shadow boards — the server's certified count only lands with the verdict.
+     */
+    const standings = computed<StandingRow[]>(() => {
+      const rows = (mp.room?.players ?? []).map((p) => ({
+        id: p.id,
+        name: p.name,
+        lines: p.id === mp.myId ? mp.mpGameState.linesCleared : (mp.shadows[p.id]?.linesCleared ?? 0),
+        eliminated: p.eliminated === true,
+        me: p.id === mp.myId,
+      }))
+      rows.sort((a, b) => {
+        if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1
+        return b.lines - a.lines
+      })
+      return rows
+    })
+
+    // ----- block E3 (bo4): round counter, break countdown, round flash and the series scoreboard -----
+    /** «Раунд N из M» for a bo4 series; null for single-round leagues. */
+    const roundText = computed<string | null>(() => {
+      const s = mp.seriesState
+      if (!s || !s.maxRounds) return null
+      return `Раунд ${Math.min(s.round, s.maxRounds)} из ${s.maxRounds}`
+    })
+
+    /** Seconds until the next bo4 round starts (the break countdown); null outside a break. */
+    const breakCountdown = computed<number | null>(() => {
+      const b = mp.breakInfo
+      if (!b) return null
+      return Math.max(0, Math.ceil((b.nextRoundAt - nowTick.value) / 1000))
+    })
+
+    /** «Раунд N — …» flash right after a round ends; cleared when the next round starts. */
+    const roundOverText = computed<string | null>(() => {
+      const r = mp.roundOverInfo
+      if (!r) return null
+      if (r.winnerId === null) return `Раунд ${r.round} — ничья`
+      const name = mp.room?.players.find((p) => p.id === r.winnerId)?.name ?? 'соперник'
+      return r.winnerId === mp.myId ? `Раунд ${r.round} — ваша победа!` : `Раунд ${r.round} выиграл ${name}`
+    })
+
+    /** bo4 series scoreboard: wins (then total lines) per seat, leader on top. */
+    const seriesRows = computed(() => {
+      const s = mp.seriesState
+      if (!s) return []
+      const rows = (mp.room?.players ?? []).map((p) => ({
+        id: p.id,
+        name: p.name,
+        wins: s.wins[p.id] ?? 0,
+        lines: s.lines[p.id] ?? 0,
+        me: p.id === mp.myId,
+      }))
+      rows.sort((a, b) => (b.wins !== a.wins ? b.wins - a.wins : b.lines - a.lines))
+      return rows
+    })
 
     // ----- input (no pause in a live match; the rules clock is shared) -----
     function fireAction(action: InputAction) {
@@ -231,6 +326,9 @@ export default defineComponent({
       mp, ownCanvas, countdown, opponents, surrenderClick, emit, GAME_CONFIG, OPP_CELL,
       QUICK_PHRASES, quick, quickReadyAt, phraseToast,
       overReasonText, dropCountdown, connectionLost,
+      myResult, myRating,
+      iAmEliminated, matchTimerText, standings,
+      roundText, breakCountdown, roundOverText, seriesRows,
     }
   },
 })
@@ -240,10 +338,11 @@ export default defineComponent({
   <div class="mp-game" data-testid="mp-game">
     <div class="opponents">
       <div v-for="{ player, shadow } in opponents" :key="player.id" class="op-panel"
+           :class="{ 'op-out': player.eliminated }"
            :data-testid="'mp-op-' + player.id.slice(0, 8)">
         <div class="op-name">
-          Соперник · {{ player.name }}
-          <span v-if="!player.connected" class="op-off">нет связи</span>
+          {{ player.eliminated ? 'Выбыл' : 'Соперник' }} · {{ player.name }}
+          <span v-if="!player.connected && !player.eliminated" class="op-off">нет связи</span>
         </div>
         <div v-if="shadow" class="op-grid" :style="{ gridTemplateColumns: `repeat(${GAME_CONFIG.boardWidth}, ${OPP_CELL}px)` }">
           <template v-for="(row, y) in shadow.board" :key="y">
@@ -253,6 +352,7 @@ export default defineComponent({
         </div>
         <div v-else class="op-empty">стакан соперника появится здесь</div>
         <div class="op-meta" v-if="shadow">линии: {{ shadow.linesCleared }} · далее: {{ shadow.nextType ?? '—' }}</div>
+        <div v-if="player.eliminated" class="op-out-mark" data-testid="mp-op-eliminated">выбыл</div>
       </div>
     </div>
 
@@ -273,6 +373,14 @@ export default defineComponent({
         = {{ mp.lockRejected.value }})<span v-if="mp.lockRejected.hint">: {{ mp.lockRejected.hint }}</span>.
         Матч будет закрыт — это ошибка приложения, а не ваша.
       </div>
+      <div v-if="iAmEliminated && !mp.matchOverInfo && !mp.breakInfo" class="mp-banner mp-banner-warn" data-testid="mp-eliminated">
+        Вы выбыли из матча — остальные доигрывают, ждём его конца
+      </div>
+      <!-- Block E3 (bo4): between rounds — the round result flash plus the automatic next-round countdown. -->
+      <div v-if="mp.breakInfo && !mp.matchOverInfo" class="mp-break-overlay" data-testid="mp-break">
+        <div v-if="roundOverText" class="mp-break-result" data-testid="mp-break-result">{{ roundOverText }}</div>
+        <div class="mp-break-next">Следующий раунд через <b data-testid="mp-break-countdown">{{ breakCountdown ?? 0 }}</b> с</div>
+      </div>
       <div v-if="phraseToast" class="mp-phrase-toast" data-testid="mp-phrase-toast">
         <b>{{ phraseToast.name }}:</b> {{ phraseToast.text }}
       </div>
@@ -281,7 +389,17 @@ export default defineComponent({
         <div v-if="overReasonText" class="over-reason" data-testid="mp-over-reason">{{ overReasonText }}</div>
         <div v-for="r in mp.matchOverInfo.results" :key="r.playerId" class="over-row">
           <span class="over-place">#{{ r.placement }}</span> {{ r.name }}
+          <span v-if="r.wins !== undefined" class="over-wins">{{ r.wins }} поб.</span>
           <span class="over-lines">{{ r.lines }} лин.</span>
+        </div>
+        <!-- Block E5: this seat's rating delta (absent when unrated or spectating). -->
+        <div v-if="myRating" class="over-rating" data-testid="mp-over-rating">
+          <div class="over-rating-mmr" data-testid="mp-over-mmr">
+            MMR {{ myRating.mmrDelta >= 0 ? '+' : '' }}{{ Math.round(myRating.mmrDelta) }} → {{ myRating.newMmr }}
+          </div>
+          <div class="over-rating-exp" data-testid="mp-over-exp">
+            +{{ myRating.expGained }} EXP · уровень {{ myRating.newLevel }}<span v-if="myRating.levelUp"> 🎉</span>
+          </div>
         </div>
         <button class="mp-btn" data-testid="mp-to-room" @click="emit('room')">В комнату</button>
       </div>
@@ -289,10 +407,35 @@ export default defineComponent({
 
     <div class="side">
       <div class="room-code-mini">{{ mp.room?.code }}</div>
+      <div v-if="matchTimerText" class="stat"><span>Время</span><b data-testid="mp-timer">{{ matchTimerText }}</b></div>
+      <div v-if="roundText" class="stat"><span>Серия</span><b data-testid="mp-round">{{ roundText }}</b></div>
       <div class="stat"><span>Счёт</span><b>{{ mp.mpGameState.score }}</b></div>
       <div class="stat"><span>Линии</span><b>{{ mp.mpGameState.linesCleared }}</b></div>
       <div class="stat"><span>Уровень</span><b>{{ mp.mpGameState.level }}</b></div>
-      <button v-if="!mp.matchOverInfo" class="mp-btn mp-btn-surrender" data-testid="mp-surrender" @click="surrenderClick">
+      <div class="mp-standings" data-testid="mp-standings">
+        <div class="standings-title">Рейтинг выживания</div>
+        <div v-for="(row, i) in standings" :key="row.id" class="standing-row"
+             :class="{ 'standing-me': row.me, 'standing-out': row.eliminated }"
+             :data-testid="'mp-standing-' + row.id.slice(0, 8)">
+          <span class="standing-place">{{ i + 1 }}</span>
+          <span class="standing-name">{{ row.name }}{{ row.me ? ' · вы' : '' }}</span>
+          <span class="standing-lines">{{ row.lines }}</span>
+        </div>
+      </div>
+      <!-- Block E3 (bo4): the series scoreboard — round wins per seat (total lines as the tie-break). -->
+      <div v-if="seriesRows.length" class="mp-standings mp-series" data-testid="mp-series">
+        <div class="standings-title">
+          Счёт серии<span v-if="mp.seriesState"> · до {{ mp.seriesState.winsNeeded }} побед</span>
+        </div>
+        <div v-for="(row, i) in seriesRows" :key="row.id" class="standing-row"
+             :class="{ 'standing-me': row.me }"
+             :data-testid="'mp-series-' + row.id.slice(0, 8)">
+          <span class="standing-place">{{ i + 1 }}</span>
+          <span class="standing-name">{{ row.name }}{{ row.me ? ' · вы' : '' }}</span>
+          <span class="standing-lines">{{ row.wins }}</span>
+        </div>
+      </div>
+      <button v-if="!mp.matchOverInfo && !iAmEliminated" class="mp-btn mp-btn-surrender" data-testid="mp-surrender" @click="surrenderClick">
         Сдаться
       </button>
       <div class="mp-quick" data-testid="mp-quick">
@@ -324,6 +467,29 @@ export default defineComponent({
 .op-cell { border-radius: 1px; }
 .op-empty { font-size: 11px; color: #8aa; padding: 10px 2px; }
 .op-meta { font-size: 11px; color: #8aa; margin-top: 6px; }
+/* Block E: an eliminated seat's glass dims and carries an «выбыл» mark. */
+.op-out { opacity: 0.45; border-color: #667; box-shadow: none; }
+.op-out-mark {
+  margin-top: 6px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em;
+  color: #ff8888; text-transform: uppercase;
+}
+/* Block E: the always-visible survival ranking (GDD §3.2). */
+.mp-standings {
+  border: 1px solid rgba(0, 245, 255, 0.25);
+  border-radius: 8px;
+  padding: 8px;
+  width: 150px;
+}
+.standings-title { font-size: 11px; letter-spacing: 0.06em; color: #8aa; text-transform: uppercase; margin-bottom: 6px; }
+.standing-row {
+  display: flex; align-items: baseline; gap: 6px;
+  font-size: 12px; padding: 2px 0;
+}
+.standing-place { width: 14px; color: #8aa; }
+.standing-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.standing-lines { color: #00f5ff; font-variant-numeric: tabular-nums; }
+.standing-me .standing-name { color: #00f5ff; font-weight: 700; }
+.standing-out { opacity: 0.5; text-decoration: line-through; }
 .own-wrap { position: relative; }
 /* Which glass is whose: without these labels two boards side by side read as "my stack is
    mirrored from my opponent", especially when both players are idle and the shared bag makes
@@ -374,6 +540,23 @@ export default defineComponent({
   z-index: 4;
 }
 .mp-banner-warn { border-color: #ffe600; color: #ffe600; }
+/* Block E3 (bo4): between-rounds break overlay — the round result flash + the automatic countdown. */
+.mp-break-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 10, 26, 0.82);
+  border-radius: 8px;
+  z-index: 4;
+  text-align: center;
+}
+.mp-break-result { font-size: 18px; font-weight: 700; color: #00f5ff; }
+.mp-break-next { font-size: 14px; color: #cfe8ff; }
+.mp-break-next b { color: #ffe600; font-size: 20px; font-variant-numeric: tabular-nums; }
 .mp-over {
   position: absolute;
   inset: 0;
@@ -390,7 +573,16 @@ export default defineComponent({
 .over-reason { font-size: 13px; color: #cfe8ff; text-align: center; max-width: 90%; }
 .over-row { display: flex; gap: 10px; }
 .over-place { color: #ffe600; font-weight: 700; }
+.over-wins { color: #00f5ff; margin-left: 6px; font-weight: 700; }
 .over-lines { color: #8aa; margin-left: 6px; }
+.over-rating {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(0, 245, 255, 0.25);
+  text-align: center;
+}
+.over-rating-mmr { color: #b9a6ff; font-weight: 700; font-variant-numeric: tabular-nums; }
+.over-rating-exp { color: #8fd6ff; font-size: 13px; margin-top: 2px; }
 .side { display: flex; flex-direction: column; gap: 10px; min-width: 150px; }
 .room-code-mini { text-align: center; letter-spacing: 4px; color: #ffe600; font-weight: 900; margin-bottom: 6px; }
 .stat { display: flex; justify-content: space-between; border: 1px solid rgba(0, 245, 255, 0.25); border-radius: 6px; padding: 6px 10px; }

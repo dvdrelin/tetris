@@ -4,10 +4,13 @@ import { WebSocketServer, WebSocket as WsSocket } from 'ws'
 import type { ConnTransportStats } from '@neon-tetris/shared'
 import { join } from 'path'
 import { ScoreService } from './services/scoreService'
+import { ProfileService } from './services/profileService'
 import { RoomServer } from './servers/roomServer'
 import { createGameRouter } from './routes/gameRouter'
 import { createHealthRouter } from './routes/healthRouter'
 import { createMpLogRouter } from './routes/mpLogRouter'
+import { createMpRoomsRouter } from './routes/mpRoomsRouter'
+import { createMpProfileRouter } from './routes/mpProfileRouter'
 import { RateLimiter } from './middleware/rate-limit'
 import { MP_CONFIG } from './config/mpConfig'
 import { MatchLogStore } from './services/matchLog'
@@ -36,6 +39,8 @@ const scoreLimiter = new RateLimiter({ windowMs: SCORE_WINDOW_MS, max: SCORE_MAX
 // One ScoreService for the whole process: the game API and the health self-check
 // must describe the same store, not two independently created ones.
 const scoreService = new ScoreService()
+// Block E5: one ProfileService (players.json) backs MP rating/EXP for the whole process.
+const profileService = new ProfileService()
 
 // WebSocket server is created before the routes so /api/health can report live clients.
 // MP block B: maxPayload caps one inbound frame — protocol messages are small, 16 KiB kills
@@ -45,7 +50,7 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: MP_CONFIG.maxPaylo
 // the container mounts). Read them back over GET /api/mp/matches (needs MP_ADMIN_TOKEN) and replay
 // any of them offline with `npm run mp:replay`.
 const matchLog = new MatchLogStore({ enabled: MP_CONFIG.logsEnabled, maxFiles: MP_CONFIG.logMaxFiles })
-const roomServer = new RoomServer({ matchLog })
+const roomServer = new RoomServer({ matchLog, profileService })
 
 // Built SPA directory (production image: /app/frontend/dist).
 const FRONTEND_DIST = join(__dirname, '..', '..', 'frontend', 'dist')
@@ -68,6 +73,12 @@ app.use('/api', createGameRouter(scoreService, { scoreLimiter }))
 
 // MP match-log API (read-only, MP_ADMIN_TOKEN-protected; 503 when no token is configured).
 app.use('/api/mp', createMpLogRouter(matchLog, { adminToken: MP_CONFIG.logAdminToken }))
+
+// Block E: the public lobby room list (polled by the lobby screen; public by design — the list
+// carries no passwords, ids or chat, only what a room card needs).
+app.use('/api/mp', createMpRoomsRouter(roomServer))
+// Block E5: the player profile read (own tier/level/MMR for the lobby; read-only).
+app.use('/api/mp', createMpProfileRouter(profileService))
 
 // Serve frontend static files in production
 app.use(express.static(FRONTEND_DIST))

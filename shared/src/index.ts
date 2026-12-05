@@ -8,6 +8,8 @@ export * from './cqrs/queries';
 export * from './domain/board';
 export * from './domain/pieces';
 export * from './domain/player-name';
+export * from './domain/player-profile';
+export * from './domain/rating';
 export * from './domain/types';
 export * from './engine/game-engine';
 export * from './input/input-actions';

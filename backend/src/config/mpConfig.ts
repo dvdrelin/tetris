@@ -33,6 +33,30 @@ export const MP_CONFIG = Object.freeze({
   transportPingMs: num('MP_TRANSPORT_PING_MS', 30_000),
   /** heads_up time limit (02_GAME_CONFIG match.heads_up.time_limit_sec). */
   timeLimitSec: num('MP_TIME_LIMIT_SEC', 180),
+  /**
+   * Block E: shortlist is a last-man-standing FFA with a longer clock (02_GAME_CONFIG
+   * match.shortlist.time_limit_sec = 300). bo4 rounds are shorter still (E3).
+   */
+  shortlistTimeLimitSec: num('MP_SHORTLIST_TIME_LIMIT_SEC', 300),
+  /**
+   * Block E3 (BO4, GDD §3.1 + deep-dive P7): a series of short rounds, first to `bo4WinsNeeded`
+   * round wins takes the match, capped at `bo4MaxRounds`. Each round is a fresh-seed mini-match
+   * (shortlist-style) of `bo4RoundTimeLimitSec` with a `bo4BreakMs` pause between rounds.
+   */
+  bo4WinsNeeded: num('MP_BO4_WINS_NEEDED', 3),
+  bo4MaxRounds: num('MP_BO4_MAX_ROUNDS', 5),
+  bo4RoundTimeLimitSec: num('MP_BO4_ROUND_TIME_LIMIT_SEC', 90),
+  bo4BreakMs: num('MP_BO4_BREAK_MS', 5_000),
+  /**
+   * Block E4 (04_SPECTATOR_MODE.md §4): how many spectators may watch one room at once. A cap keeps
+   * a single popular room from turning into a connection DoS; 0 disables spectating.
+   */
+  spectatorCap: num('MP_SPECTATOR_CAP', 20),
+  /**
+   * Block E (GDD §3.3): once a room is full and somebody refuses to ready up, the host may force
+   * the start after this long. 0 disables the force-start path.
+   */
+  readyCheckTimeoutMs: num('MP_READY_CHECK_TIMEOUT_MS', 60_000),
   /** How often scheduled garbage is checked against the clock and shipped out. */
   garbageSweepMs: num('MP_GARBAGE_SWEEP_MS', 250),
   /** GDD room.fast_phrase: one preset phrase per player per window, length cap 50. */

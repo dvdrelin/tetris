@@ -137,6 +137,11 @@ export interface ReplayBundle {
   rngCalls?: number
   /** Set when the match was still running when the log was read: seed and garbage contents are hidden. */
   redacted?: string
+  /**
+   * Block E: the rules this match ran under (league/targeting/time limits), read back from the
+   * `match_start` record. The offline replay needs `targeting` to model attack victim-picking.
+   */
+  config?: { league?: string; targeting?: string } | null
 }
 
 export interface ReplayScheduled {
@@ -203,7 +208,7 @@ export function bundleFromLines(lines: MatchLogLine[]): ReplayBundle | null {
   if (!lines.length) return null
   const start = lines.find((l) => l.event === 'match_start')
   if (!start) return null
-  const data = (start.data ?? {}) as { seed?: number; startTime?: number; players?: MatchLogPlayer[] }
+  const data = (start.data ?? {}) as { seed?: number; startTime?: number; players?: MatchLogPlayer[]; config?: { league?: string; targeting?: string } | null }
   const bundle: ReplayBundle = {
     code: lines[0].room,
     seed: typeof data.seed === 'number' ? data.seed : 0,
@@ -218,6 +223,7 @@ export function bundleFromLines(lines: MatchLogLine[]): ReplayBundle | null {
     verdicts: [],
     ends: [],
     events: [],
+    config: data.config ?? null,
   }
   // Жизнь комнаты до матча (кто заходил и выходил, пока все были в лобби) лежит в заголовке —
   // вытаскиваем её в тот же таймлайн, иначе «меня выбросило из комнаты» снова нечем объяснить.

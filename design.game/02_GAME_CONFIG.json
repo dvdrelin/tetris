@@ -61,11 +61,11 @@
     },
 
     "bo4": {
-      "wins_needed": 4,
+      "wins_needed": 3,
       "round_duration_sec": 90,
-      "break_duration_sec": 10,
+      "break_duration_sec": 5,
       "new_seed_per_round": true,
-      "max_rounds": 7
+      "max_rounds": 5
     }
   },
 

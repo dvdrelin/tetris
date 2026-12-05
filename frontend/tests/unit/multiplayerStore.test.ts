@@ -2,7 +2,7 @@
 // token hygiene) tested against a fake WebSocket and the real protocol messages.
 import { setActivePinia, createPinia } from 'pinia'
 import {
-  ServerMsgType, ClientMsgType, MpErrorCode, RoomSnapshot, CommandType,
+  ServerMsgType, ClientMsgType, MpErrorCode, RoomSnapshot, CommandType, GAME_CONFIG,
 } from '@neon-tetris/shared'
 import { useMultiplayerStore } from '../../src/stores/multiplayerStore'
 
@@ -54,6 +54,11 @@ function roomSnapshot(over: Partial<RoomSnapshot> = {}): RoomSnapshot {
       { id: 'p2', name: 'Guest', host: false, ready: false, connected: true, playerIndex: 1 },
     ],
     chat: [],
+    name: 'Комната AB12',
+    league: 'heads_up',
+    targeting: 'top',
+    locked: false,
+    canForceStart: false,
     ...over,
   }
 }
@@ -83,8 +88,35 @@ describe('connection and room join', () => {
   test('createRoom sends the wire message after the socket opens', () => {
     const store = setupStore()
     store.createRoom('Хост')
-    expect(ws().lastSent()).toEqual({ type: ClientMsgType.CreateRoom, payload: { name: 'Хост', client: { app: 'dev' } } })
+    const msg = ws().lastSent()
+    expect(msg.type).toBe(ClientMsgType.CreateRoom)
+    expect(msg.payload.name).toBe('Хост')
+    expect(msg.payload.client).toEqual({ app: 'dev' })
+    // Block E: the persistent anonymous profile id rides along with create/join (and is stored).
+    expect(msg.payload.profileId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(localStorage.getItem('neon-tetris.profileId')).toBe(msg.payload.profileId)
     expect(store.connected).toBe(true)
+  })
+
+  test('createRoom carries the modal options (name, league, targeting, password)', () => {
+    const store = setupStore()
+    store.createRoom('Хост', { roomName: 'Вечерняя битва', league: 'shortlist', targeting: 'all', password: '1234' })
+    expect(ws().lastSent().payload).toMatchObject({
+      roomName: 'Вечерняя битва',
+      league: 'shortlist',
+      targeting: 'all',
+      password: '1234',
+    })
+  })
+
+  test('joinRoom carries the code, the optional password and the profile id', () => {
+    const store = setupStore()
+    store.joinRoom('ab-12', 'Гость', '4321')
+    expect(ws().lastSent()).toEqual({
+      type: ClientMsgType.JoinRoom,
+      payload: expect.objectContaining({ code: 'AB12', name: 'Гость', password: '4321' }),
+    })
+    expect(ws().lastSent().payload.profileId).toMatch(/^[0-9a-f-]{36}$/)
   })
 
   test('room_created binds room, myId and persists the rejoin token', () => {
@@ -121,6 +153,114 @@ describe('connection and room join', () => {
     expect(store.room).toBeNull()
     expect(store.me).toBeNull()
     expect(sessionStorage.getItem('nt_mp_rejoin')).toBeNull()
+  })
+})
+
+describe('lobby list (block E)', () => {
+  const RealFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = RealFetch
+    jest.restoreAllMocks()
+  })
+
+  test('loadRooms fills the list from GET /api/mp/rooms', async () => {
+    const store = setupStore()
+    const rooms = [{ code: 'AB12', name: 'Битва', league: 'heads_up', targeting: 'top', locked: false, players: 1, maxPlayers: 2, phase: 'lobby', hostName: 'Host' }]
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ rooms }) }))
+    await store.loadRooms()
+    expect(store.roomList).toEqual(rooms)
+    expect(store.lobbyError).toBeNull()
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/mp/rooms')
+  })
+
+  test('loadRooms filters by league on the wire', async () => {
+    const store = setupStore()
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ rooms: [] }) }))
+    await store.loadRooms('shortlist')
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/mp/rooms?league=shortlist')
+  })
+
+  test('a failed fetch keeps the last list, states the error and warns (never console.error)', async () => {
+    const store = setupStore()
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ rooms: [{ code: 'AB12' }] }) }))
+    await store.loadRooms()
+    expect(store.roomList).toHaveLength(1)
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => { throw new Error('offline') })
+    await store.loadRooms()
+    expect(store.roomList).toHaveLength(1) // the last known list stays on screen
+    expect(store.lobbyError).toBe('offline')
+    expect(warn).toHaveBeenCalled()
+  })
+
+  test('startLobbyPolling loads at once and repeats; stopLobbyPolling halts it', async () => {
+    jest.useFakeTimers()
+    const store = setupStore()
+    const fetchMock = jest.fn(async () => ({ ok: true, json: async () => ({ rooms: [] }) }))
+    // @ts-expect-error test double
+    globalThis.fetch = fetchMock
+    store.startLobbyPolling('heads_up', 3000)
+    await Promise.resolve() // let the immediate load settle
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    jest.advanceTimersByTime(3000)
+    await Promise.resolve()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    store.stopLobbyPolling()
+    jest.advanceTimersByTime(9000)
+    await Promise.resolve()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    jest.useRealTimers()
+  })
+})
+
+describe('own profile (block E5)', () => {
+  const RealFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = RealFetch
+    jest.restoreAllMocks()
+  })
+
+  test('fetchProfile fills myProfile from GET /api/mp/profile', async () => {
+    const store = setupStore()
+    const profile = {
+      profileId: 'pid-1', name: 'Alice', mmr: 1024, rd: 340, sigma: 0.06, peakMmr: 1024,
+      exp: 100, level: 1, tier: 'silver_1', gamesPlayed: 1, wins: 1, totalLinesCleared: 5,
+      lastMatchAt: '2026-01-01T00:00:00.000Z',
+    }
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ profile }) }))
+    await store.fetchProfile()
+    expect(store.myProfile).toEqual(profile)
+    const url = (globalThis.fetch as jest.Mock).mock.calls[0][0] as string
+    expect(url).toMatch(/^\/api\/mp\/profile\?profileId=/)
+  })
+
+  test('an unrated profile (null on the wire) leaves myProfile null', async () => {
+    const store = setupStore()
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ profile: null }) }))
+    await store.fetchProfile()
+    expect(store.myProfile).toBeNull()
+  })
+
+  test('a failed fetch warns and keeps the previous profile on screen', async () => {
+    const store = setupStore()
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ profile: { profileId: 'pid-1', mmr: 1100 } }) }))
+    await store.fetchProfile()
+    expect(store.myProfile?.mmr).toBe(1100)
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => { throw new Error('offline') })
+    await store.fetchProfile()
+    expect(store.myProfile?.mmr).toBe(1100) // the last known profile stays
+    expect(warn).toHaveBeenCalled()
   })
 })
 
@@ -570,5 +710,266 @@ describe('garbage bookkeeping and match-end notices (5.1 fixes)', () => {
     expect(store.invalidMoveSeen).toBe(false)
     ws().feed({ type: ServerMsgType.Error, payload: { code: MpErrorCode.InvalidMove, message: 'nope' } })
     expect(store.invalidMoveSeen).toBe(true)
+  })
+})
+
+// Block E2: elimination notices and the host's force start (shortlist FFA, GDD §3.2/§3.3).
+describe('block E2: elimination and force start', () => {
+  test('forceStart sends the wire message', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: roomSnapshot(), token: 't', playerId: 'p1' } })
+    store.forceStart()
+    expect(ws().lastSent()).toEqual({ type: ClientMsgType.ForceStart })
+  })
+
+  test('my own elimination sets the reason and stops the local engine', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: roomSnapshot(), token: 't', playerId: 'p1' } })
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 7, startTime: Date.now() + 50, playerIndex: 0, league: 'shortlist', timeLimitSec: 300 },
+      })
+      jest.advanceTimersByTime(60)
+      expect(store.mpGameState.isRunning).toBe(true)
+
+      ws().feed({
+        type: ServerMsgType.PlayerEliminated,
+        payload: { playerId: 'p1', name: 'Host', reason: 'topout', survivors: ['p2'] },
+      })
+      expect(store.myEliminatedReason).toBe('topout')
+      // The engine is out of the match: ticking no longer produces locks (the board freezes).
+      const locksBefore = ws().sent.filter((m) => m.type === ClientMsgType.PieceLock).length
+      for (let i = 0; i < 60; i++) store.mpTick(250)
+      const locksAfter = ws().sent.filter((m) => m.type === ClientMsgType.PieceLock).length
+      expect(locksAfter).toBe(locksBefore)
+      // My own elimination is a banner, not a toast about «someone».
+      expect(store.lastEvent ?? '').not.toMatch(/выбыл/)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('an opponent elimination surfaces as a toast line', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: roomSnapshot(), token: 't', playerId: 'p1' } })
+    ws().feed({
+      type: ServerMsgType.PlayerEliminated,
+      payload: { playerId: 'p2', name: 'Вова', reason: 'left', survivors: ['p1'] },
+    })
+    expect(store.myEliminatedReason).toBeNull()
+    expect(store.lastEvent).toBe('Вова выбыл')
+  })
+
+  test('a new match clears the elimination flag', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: roomSnapshot(), token: 't', playerId: 'p1' } })
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 7, startTime: Date.now() + 50, playerIndex: 0, league: 'shortlist', timeLimitSec: 300 },
+      })
+      ws().feed({
+        type: ServerMsgType.PlayerEliminated,
+        payload: { playerId: 'p1', name: 'Host', reason: 'invalid_move', survivors: ['p2'] },
+      })
+      expect(store.myEliminatedReason).toBe('invalid_move')
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 8, startTime: Date.now() + 50, playerIndex: 0, league: 'shortlist', timeLimitSec: 300 },
+      })
+      expect(store.myEliminatedReason).toBeNull()
+      expect(store.match?.seed).toBe(8)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+})
+
+describe('block E3: bo4 rounds and series', () => {
+  const bo4Room = (over: Partial<RoomSnapshot> = {}) =>
+    roomSnapshot({ league: 'bo4', maxPlayers: 4, ...over })
+
+  test('a snapshot carrying the series seeds the scoreboard', () => {
+    const store = setupStore()
+    ws().feed({
+      type: ServerMsgType.RoomSnapshot,
+      payload: {
+        room: bo4Room({
+          phase: 'playing',
+          series: { round: 2, wins: { p1: 1, p2: 0 }, lines: { p1: 30, p2: 12 }, winsNeeded: 3, maxRounds: 5 },
+        }),
+      },
+    })
+    expect(store.seriesState?.round).toBe(2)
+    expect(store.seriesState?.wins.p1).toBe(1)
+    expect(store.seriesState?.winsNeeded).toBe(3)
+    expect(store.seriesState?.maxRounds).toBe(5)
+  })
+
+  test('round over records the result + series score and freezes the engine', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: bo4Room(), token: 't', playerId: 'p1' } })
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 7, startTime: Date.now() + 50, playerIndex: 0, league: 'bo4', timeLimitSec: 90, round: 1 },
+      })
+      jest.advanceTimersByTime(60)
+      expect(store.mpGameState.isRunning).toBe(true)
+
+      ws().feed({
+        type: ServerMsgType.RoundOver,
+        payload: { round: 1, winnerId: 'p1', reason: 'last_standing', wins: { p1: 1, p2: 0 }, lines: { p1: 20, p2: 5 } },
+      })
+      expect(store.roundOverInfo?.winnerId).toBe('p1')
+      expect(store.roundOverInfo?.reason).toBe('last_standing')
+      expect(store.seriesState?.round).toBe(1)
+      expect(store.seriesState?.wins.p1).toBe(1)
+      // The board is frozen for the break: ticking no longer produces locks.
+      const locksBefore = ws().sent.filter((m) => m.type === ClientMsgType.PieceLock).length
+      for (let i = 0; i < 60; i++) store.mpTick(250)
+      const locksAfter = ws().sent.filter((m) => m.type === ClientMsgType.PieceLock).length
+      expect(locksAfter).toBe(locksBefore)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('break start arms the countdown; the next round clears it and advances the seed', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: bo4Room(), token: 't', playerId: 'p1' } })
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 7, startTime: Date.now() + 50, playerIndex: 0, league: 'bo4', timeLimitSec: 90, round: 1 },
+      })
+      ws().feed({
+        type: ServerMsgType.BreakStart,
+        payload: { round: 1, nextRound: 2, nextRoundAt: Date.now() + 5000, wins: { p1: 1, p2: 0 }, lines: { p1: 20, p2: 5 } },
+      })
+      expect(store.breakInfo?.nextRound).toBe(2)
+      // A fresh round (new seed) clears the break and the round flash, and carries the round number.
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 8, startTime: Date.now() + 50, playerIndex: 0, league: 'bo4', timeLimitSec: 90, round: 2 },
+      })
+      expect(store.breakInfo).toBeNull()
+      expect(store.roundOverInfo).toBeNull()
+      expect(store.match?.seed).toBe(8)
+      expect(store.match?.round).toBe(2)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('a decided series ends with a points verdict carrying round wins', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: bo4Room(), token: 't', playerId: 'p1' } })
+    ws().feed({
+      type: ServerMsgType.MatchOver,
+      payload: {
+        reason: 'points',
+        winnerId: 'p1',
+        results: [
+          { playerId: 'p1', name: 'Host', placement: 1, score: 0, lines: 55, wins: 3 },
+          { playerId: 'p2', name: 'Guest', placement: 2, score: 0, lines: 40, wins: 1 },
+        ],
+      },
+    })
+    expect(store.matchOverInfo?.reason).toBe('points')
+    expect(store.matchOverInfo?.winnerId).toBe('p1')
+    expect(store.matchOverInfo?.results[0].wins).toBe(3)
+  })
+})
+
+// ===== Block E4: spectator mode (design.game/04_SPECTATOR_MODE.md) =====
+
+/** A 10×20 grid of empty cells, with two coloured cells on the bottom row (a seeded stack). */
+function seededBoard(): number[][] {
+  const grid = Array.from({ length: GAME_CONFIG.boardHeight }, () =>
+    Array.from({ length: GAME_CONFIG.boardWidth }, () => 0),
+  )
+  grid[GAME_CONFIG.boardHeight - 1][0] = 1
+  grid[GAME_CONFIG.boardHeight - 1][1] = 2
+  return grid
+}
+
+describe('block E4: spectator mode', () => {
+  test('spectateRoom sends the wire message with the normalized code and the name', () => {
+    const store = setupStore()
+    store.spectateRoom('ab-12', 'Зритель')
+    const msg = ws().lastSent()
+    expect(msg.type).toBe(ClientMsgType.SpectateRoom)
+    expect(msg.payload.code).toBe('AB12')
+    expect(msg.payload.name).toBe('Зритель')
+    expect(msg.payload.client).toEqual({ app: 'dev' })
+    // A spectator holds no seat: nothing changes locally until the server's welcome arrives.
+    expect(store.spectatorMode).toBe(false)
+    expect(store.room).toBeNull()
+  })
+
+  test('the welcome flips spectator mode, seeds the room and the live boards', () => {
+    const store = setupStore()
+    ws().feed({
+      type: ServerMsgType.SpectatorWelcome,
+      payload: {
+        room: roomSnapshot({ phase: 'playing' }),
+        match: { startTime: Date.now() + 5000, timeLimitSec: 180, league: 'heads_up' },
+        boards: [
+          { playerId: 'p1', board: seededBoard(), linesCleared: 3, eliminated: false },
+          { playerId: 'p2', board: seededBoard(), linesCleared: 0, eliminated: true },
+        ],
+        series: null,
+      },
+    })
+    expect(store.spectatorMode).toBe(true)
+    expect(store.room?.code).toBe('AB12')
+    expect(store.myId).toBeNull() // a spectator is not a seat
+    expect(store.match?.playerIndex).toBe(-1)
+    // Both boards are seeded from the server state (the spectator watches everyone, mid-match or not).
+    expect(store.shadows['p1']).toBeTruthy()
+    expect(store.shadows['p1'].linesCleared).toBe(3)
+    expect(store.shadows['p1'].board.flat().some((v) => v !== 0)).toBe(true)
+    expect(store.shadows['p2']).toBeTruthy()
+  })
+
+  test('a spectator game_start feeds the clock but never spins up a local engine', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.SpectatorWelcome, payload: { room: roomSnapshot(), match: null, boards: [], series: null } })
+    expect(store.spectatorMode).toBe(true)
+    ws().feed({
+      type: ServerMsgType.GameStart,
+      payload: { seed: 5, startTime: Date.now() + 50, playerIndex: -1, league: 'heads_up', timeLimitSec: 180 },
+    })
+    expect(store.match?.seed).toBe(5)
+    // No local engine: the spectator's own game state stays idle (it never plays).
+    expect(store.mpGameState.isRunning).toBe(false)
+    expect(store.mpGameState.isGameOver).toBe(false)
+  })
+
+  test('relayed locks build shadow boards for every seat (a spectator has no "own" board)', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.SpectatorWelcome, payload: { room: roomSnapshot(), match: null, boards: [], series: null } })
+    ws().feed({
+      type: ServerMsgType.PieceLockedRelay,
+      payload: { playerId: 'p1', lock: { globalStep: 1, pieceType: 'O', x: 0, y: 18, rotation: 0, linesCleared: 0 } },
+    })
+    expect(store.shadows['p1']).toBeTruthy()
+    expect(store.shadows['p1'].board.flat().some((v) => v !== 0)).toBe(true)
+  })
+
+  test('leaving clears spectator mode and the room', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.SpectatorWelcome, payload: { room: roomSnapshot(), match: null, boards: [], series: null } })
+    expect(store.spectatorMode).toBe(true)
+    store.leaveRoom()
+    expect(store.spectatorMode).toBe(false)
+    expect(store.room).toBeNull()
+    expect(ws().lastSent().type).toBe(ClientMsgType.LeaveRoom)
   })
 })

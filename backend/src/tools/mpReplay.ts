@@ -102,7 +102,11 @@ function main(): number {
   }
 
   let fakeNow = bundle.startedAt
-  const state = new MatchState(bundle.players.map((p) => p.playerId), bundle.seed, () => fakeNow)
+  // Block E: the live match picks attack victims under its own targeting rule (GDD §1.3), and the
+  // log records that rule in its header. Model it here too, or the replay fights a different game.
+  const cfgTargeting = bundle.config?.targeting
+  const targeting = cfgTargeting === 'all' || cfgTargeting === 'random' ? cfgTargeting : 'top'
+  const state = new MatchState(bundle.players.map((p) => p.playerId), bundle.seed, () => fakeNow, undefined, true, targeting)
 
   console.log(`room ${bundle.code}  seed ${bundle.seed}  started ${new Date(bundle.startedAt).toISOString()}`)
   console.log(`players: ${bundle.players.map((p) => `#${p.playerIndex} ${p.name} (${p.playerId.slice(0, 8)})`).join(' | ')}`)
@@ -148,6 +152,12 @@ function main(): number {
       }
     }
   }
+  // Block E: eliminations and deferred attacks are driven off the log's own timeline — a seat that
+  // went out stops receiving, and `top`/`random` attacks fire (and pick their victim) when due.
+  const eliminations = bundle.events
+    .filter((e) => e.event === 'player_eliminated' && e.playerId)
+    .sort((a, b) => a.t - b.t)
+  let elimIdx = 0
   // Отпечатки досок, которые сервер писал рядом со своими вердиктами: по ним первое расхождение
   // находится за O(1) глаз, а не чтением локов.
   const loggedDigests = new Map<string, { digest: string; snapshot?: string; origin: string }>()
@@ -161,6 +171,13 @@ function main(): number {
     // Reuse the recorded wall-clock gaps: MatchState schedules garbage on a clock, so the replay
     // keeps the same rhythm (that is what makes "did the sweep beat the lock?" reproducible).
     fakeNow = Math.max(fakeNow, lock.t)
+    // Block E: walk the elimination timeline, then fire every deferred attack that is due (the
+    // victim is picked here, exactly as the live server's sweep does), then hand out arrivals.
+    while (elimIdx < eliminations.length && eliminations[elimIdx].t <= fakeNow) {
+      state.eliminatePlayer(eliminations[elimIdx].playerId as string)
+      elimIdx += 1
+    }
+    state.resolveDueAttacks(fakeNow)
     // The live server hands scheduled garbage out on its own 250 ms sweep (`sweepGarbage` →
     // `takeDueArrivals`), and `applyReportedGarbage` only absorbs rows that were *handed out*.
     // Without this step the replay board never receives them, so any lock resting on an incoming

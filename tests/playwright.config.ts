@@ -16,8 +16,9 @@ export default defineConfig({
   webServer: [
     {
       // MP E2E needs a comfortable countdown window (multi-context Playwright steps are slow);
-      // the room server reads MP_START_DELAY_MS from the environment (mpConfig).
-      command: 'set MP_START_DELAY_MS=6000&& set MP_CHAT_COOLDOWN_MS=200&& npm run dev:backend',
+      // the room server reads MP_START_DELAY_MS from the environment (mpConfig). MP_READY_CHECK_TIMEOUT_MS
+      // is shortened so the block-E «Старт в любом случае» window opens within the test timeout.
+      command: 'set MP_START_DELAY_MS=6000&& set MP_CHAT_COOLDOWN_MS=200&& set MP_READY_CHECK_TIMEOUT_MS=1500&& npm run dev:backend',
       port: 3000,
       reuseExistingServer: true,
       timeout: 120000,

@@ -2,7 +2,7 @@
 // combo multipliers with ceil, perfect-clear bonus + immunity, counteract, the per-player
 // garbage cap, and the anti-desync verification (bag identity incl. hold, bounds, support,
 // honest clear counts, strict step order).
-import { PieceFactoryProvider, GAME_CONFIG } from '@neon-tetris/shared'
+import { PieceFactoryProvider, GAME_CONFIG, type TargetingMode } from '@neon-tetris/shared'
 import { MatchState } from '../../src/services/matchState'
 
 const W = GAME_CONFIG.boardWidth
@@ -12,9 +12,13 @@ let clock = 1000
 const now = () => clock
 const fixedRng = () => 0.5 // hole at column 5, garbage color 4 — deterministic rows
 
-function makeState(verify = false, seed = 12345): MatchState {
+// Block E: the attack-pipeline tests below are about the *math* (delay, combo, perfect, counteract,
+// cap) for a single attacker vs a single victim. `all` queues to every alive opponent immediately —
+// for one opponent that is exactly the pre-block-E behaviour they assert. Victim *selection*
+// (`top`/`random`) and elimination get their own describe at the bottom of the file.
+function makeState(verify = false, seed = 12345, targeting: TargetingMode = 'all'): MatchState {
   clock = 1000
-  return new MatchState(['A', 'B'], seed, now, fixedRng, verify)
+  return new MatchState(['A', 'B'], seed, now, fixedRng, verify, targeting)
 }
 
 function emptyGrid(): number[][] {
@@ -273,5 +277,148 @@ describe('garbage state of the replay board (reported garbageRows counter)', () 
     expect(v.accepted).toBe(true)
     if (!v.accepted) return
     expect(v.appliedGarbage[0]).toHaveLength(7)
+  })
+})
+
+// Block E (GDD §1.3, §3.2): multi-player attack targeting and elimination. `top`/`random` pick the
+// victim when the attack *fires* (the ranking may have moved since the lock); `all` duplicates to
+// every alive opponent at lock time; an eliminated seat receives nothing and its own attacks die.
+describe('block E: targeting and elimination', () => {
+  function state3(targeting: TargetingMode, seed = 12345): MatchState {
+    clock = 1000
+    return new MatchState(['A', 'B', 'C'], seed, now, fixedRng, false, targeting)
+  }
+
+  /** A's tetris board: four full rows cleared by a vertical I at x=7, one survivor above (not a PC). */
+  function tetrisBoard(): number[][] {
+    const grid = fillBottomRows(emptyGrid(), 4, 9)
+    grid[15][0] = 1
+    return grid
+  }
+
+  const resolvedRows = (resolved: { rows: number[][] }[]): number =>
+    resolved.reduce((n, r) => n + r.rows.length, 0)
+
+  test('top: the victim is the leader at fire time, not at lock time', () => {
+    const state = state3('top')
+    state.debugInjectBoard('A', tetrisBoard())
+    const v = state.applyLock('A', lock(1, 'I', 7, 16, 1, 4))
+    expect(v.accepted).toBe(true)
+    // Deferred: no victim yet, nothing queued against anyone.
+    expect(v.sentTo).toEqual([])
+    expect(state.pendingFor('B')).toHaveLength(0)
+    expect(state.pendingFor('C')).toHaveLength(0)
+
+    // Between the lock and the shot, C overtakes B — C is the leader among the alive non-attackers.
+    state.debugSetLines('B', 2)
+    state.debugSetLines('C', 9)
+    clock = 1900
+    const { resolved } = state.resolveDueAttacks(1900)
+    expect(resolved).toHaveLength(1)
+    expect(resolved[0].victimId).toBe('C')
+    expect(pendingRowCount(state, 'C')).toBe(7)
+    expect(pendingRowCount(state, 'B')).toBe(0)
+  })
+
+  test('top: when the attacker is the leader, the pick falls to #2 for free', () => {
+    const state = state3('top')
+    state.debugSetLines('A', 30) // A leads overall
+    state.debugSetLines('B', 5)
+    state.debugSetLines('C', 10) // #2 overall
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    clock = 1900
+    const { resolved } = state.resolveDueAttacks(1900)
+    // The attacker is excluded from the candidates, so the top alive non-attacker (C) is the target.
+    expect(resolved[0].victimId).toBe('C')
+  })
+
+  test('all: every alive opponent gets the full set at lock time', () => {
+    const state = state3('all')
+    state.debugSetLines('B', 1)
+    state.debugSetLines('C', 2)
+    state.debugInjectBoard('A', tetrisBoard())
+    const v = state.applyLock('A', lock(1, 'I', 7, 16, 1, 4))
+    expect(v.accepted).toBe(true)
+    if (!v.accepted) return
+    expect(v.sentTo.map((s) => s.playerId).sort()).toEqual(['B', 'C'])
+    expect(pendingRowCount(state, 'B')).toBe(7)
+    expect(pendingRowCount(state, 'C')).toBe(7)
+  })
+
+  test('random: the victim is a living opponent and the pick is deterministic across identical matches', () => {
+    const pick = (): string => {
+      const state = state3('random')
+      state.debugSetLines('B', 3)
+      state.debugSetLines('C', 4)
+      state.debugInjectBoard('A', tetrisBoard())
+      expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+      clock = 1900
+      const { resolved } = state.resolveDueAttacks(1900)
+      expect(resolved).toHaveLength(1)
+      expect(['B', 'C']).toContain(resolved[0].victimId)
+      return resolved[0].victimId
+    }
+    // The pick hashes the attack identity (no live RNG draw), so two identical matches agree.
+    expect(pick()).toBe(pick())
+  })
+
+  test('elimination: an out seat receives nothing more, and attacks already flying to it are cancelled', () => {
+    const state = state3('all')
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true) // 7 rows each to B and C
+    expect(pendingRowCount(state, 'B')).toBe(7)
+    expect(pendingRowCount(state, 'C')).toBe(7)
+
+    const { cancelledArrivals } = state.eliminatePlayer('B')
+    expect(cancelledArrivals).toHaveLength(1)
+    expect(cancelledArrivals[0]).toMatchObject({ victimId: 'B', by: 'eliminated', count: 7 })
+    expect(pendingRowCount(state, 'B')).toBe(0)
+    expect(state.isEliminated('B')).toBe(true)
+
+    // A fresh attack from A skips the eliminated seat entirely. (Combo 2 makes the second tetris
+    // 9 rows, not 7: ceil(7 × 1.25).)
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(2, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    expect(pendingRowCount(state, 'B')).toBe(0)
+    expect(pendingRowCount(state, 'C')).toBe(16)
+  })
+
+  test('elimination: the out seat\'s own scheduled attacks never fire', () => {
+    const state = state3('top')
+    state.debugInjectBoard('B', tetrisBoard())
+    expect(state.applyLock('B', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true) // B attacks, deferred
+    // The seat's in-flight attack dies with the seat — cancelled at elimination, not at fire time.
+    const { cancelledAttacks } = state.eliminatePlayer('B')
+    expect(cancelledAttacks).toHaveLength(1)
+    expect(cancelledAttacks[0].rows).toHaveLength(7)
+    clock = 1900
+    const { resolved, cancelled } = state.resolveDueAttacks(1900)
+    expect(resolved).toHaveLength(0)
+    expect(cancelled).toHaveLength(0) // nothing left to fire
+  })
+
+  test('an eliminated seat cannot score: applyLock rejects with "player eliminated"', () => {
+    const state = state3('top')
+    state.eliminatePlayer('A')
+    const v = state.applyLock('A', lock(1, 'I', 0, 19, 0, 0))
+    expect(v.accepted).toBe(false)
+    if (!v.accepted) expect(v.violation).toMatch(/eliminated/)
+  })
+
+  test('deferred attacks respect the per-player cap at fire time', () => {
+    const state = state3('top')
+    state.debugSetLines('B', 100) // B is the leader no matter how the attackers' counts grow
+    // Three tetrides from A: combo makes them 7, 9 and 11 rows — 27 requested against a 20-row cap.
+    for (let step = 1; step <= 3; step++) {
+      state.debugInjectBoard('A', tetrisBoard())
+      expect(state.applyLock('A', lock(step, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    }
+    clock = 1900
+    const { resolved, cancelled } = state.resolveDueAttacks(1900)
+    expect(resolved).toHaveLength(3)
+    expect(resolvedRows(resolved)).toBe(20) // 7 + 9 + 4: the third shot is clamped to the room left
+    expect(pendingRowCount(state, 'B')).toBe(20)
+    expect(cancelled).toEqual([expect.objectContaining({ victimId: 'B', by: 'cap', count: 7 })])
   })
 })

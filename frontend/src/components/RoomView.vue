@@ -1,41 +1,20 @@
 <script lang="ts">
-// MP block C — the room lobby: create/join by code, roster with ready/host/seat badges, ready
-// toggle (rematch after a finished match reopens the lobby), room chat, toasts for server
-// notices. All game-start navigation is App-level (it watches the store's phase).
+// MP block C/E — the in-room screen: roster with ready/host/seat badges, ready toggle (rematch
+// after a finished match reopens the lobby), room chat, toasts for server notices. Creating and
+// joining rooms lives in LobbyView (block E); App switches here once the store's `room` lands.
+// All game-start navigation is App-level (it watches the store's phase).
 import { defineComponent, ref, watch, nextTick, onMounted } from 'vue'
 import { useMultiplayerStore } from '../stores/multiplayerStore'
-import { useGameStore } from '../stores/gameStore'
 
 export default defineComponent({
   name: 'RoomView',
   emits: ['menu'],
   setup(_, { emit }) {
     const mp = useMultiplayerStore()
-    const gameStore = useGameStore()
-    const codeDraft = ref('')
     const chatDraft = ref('')
     const chatBox = ref<HTMLElement | null>(null)
 
     onMounted(() => mp.ensureConnected())
-
-    // A room we were dropped from keeps its code in the input: rejoining is one Enter press away,
-    // and the player sees which room the notice is about.
-    watch(
-      () => mp.lostRoomCode,
-      (code) => {
-        if (code && !codeDraft.value) codeDraft.value = code
-      },
-      { immediate: true },
-    )
-
-    function createRoom() {
-      gameStore.playerName = gameStore.playerName // commit the store's normalized name
-      mp.createRoom(gameStore.playerName)
-    }
-
-    function joinByCode() {
-      mp.joinRoom(codeDraft.value, gameStore.playerName)
-    }
 
     function toggleReady() {
       mp.setReady(!(mp.me?.ready ?? false))
@@ -66,46 +45,18 @@ export default defineComponent({
       emit('menu')
     }
 
-    return { mp, codeDraft, chatDraft, chatBox, createRoom, joinByCode, toggleReady, sendChat, copyCode, goMenu, kb: (n: number) => `${(n / 1024).toFixed(1)} КБ` }
+    return { mp, chatDraft, chatBox, toggleReady, sendChat, copyCode, goMenu, kb: (n: number) => `${(n / 1024).toFixed(1)} КБ` }
   },
 })
 </script>
 
 <template>
-  <div class="room-view">
+  <div v-if="mp.room" class="room-view">
     <button class="back-btn" @click="goMenu">← Меню</button>
 
-    <div v-if="!mp.room" class="room-join">
-      <h2 class="mp-title">МУЛЬТИПЛЕЕР</h2>
-      <div v-if="mp.lostRoomCode" class="mp-error mp-error-lost" data-testid="mp-lost-room">
-        Мы потеряли место в комнате {{ mp.lostRoomCode }}: матч был закрыт, комната обновилась или
-        место заняло другое окно. Введите код заново — попадёте в ту же комнату, если в ней ещё есть
-        свободное место (состав и чат могут быть другими).
-      </div>
-      <div v-if="!mp.connected" class="mp-hint">Подключение…</div>
-      <div class="join-row">
-        <input
-          class="code-input"
-          data-testid="mp-code-input"
-          v-model="codeDraft"
-          maxlength="8"
-          placeholder="код комнаты"
-          @keyup.enter="joinByCode"
-        />
-        <button class="mp-btn" data-testid="mp-join" :disabled="!mp.connected" @click="joinByCode">
-          Войти
-        </button>
-      </div>
-      <button class="mp-btn mp-btn-big" data-testid="mp-create" :disabled="!mp.connected" @click="createRoom">
-        Создать комнату
-      </button>
-      <div v-if="mp.lastError" class="mp-error" data-testid="mp-error" @click="mp.clearNotice()">
-        {{ mp.lastError.message }}
-      </div>
-    </div>
-
-    <div v-else class="room-body">
+    <div class="room-body">
       <div class="room-head">
+        <div class="room-name" data-testid="mp-room-name" title="Название комнаты">{{ mp.room.name }}</div>
         <div class="room-code" data-testid="mp-room-code" title="Код комнаты — нажмите, чтобы скопировать"
              @click="copyCode">
           {{ mp.room.code }}
@@ -122,6 +73,7 @@ export default defineComponent({
           <span class="p-badges">
             <span v-if="p.id === mp.myId" class="badge badge-me">вы</span>
             <span class="badge" :class="p.ready ? 'badge-ready' : 'badge-idle'">{{ p.ready ? 'готов' : 'ждёт' }}</span>
+            <span v-if="p.eliminated" class="badge badge-out">выбыл</span>
             <span v-if="!p.connected" class="badge badge-off">нет связи</span>
           </span>
         </div>
@@ -143,6 +95,15 @@ export default defineComponent({
           @click="toggleReady"
         >
           {{ mp.me?.ready ? 'Отменить готовность' : 'Готов' }}
+        </button>
+        <button
+          v-if="mp.me?.host && mp.room.canForceStart && mp.room.phase === 'lobby'"
+          class="mp-btn mp-btn-big mp-btn-force"
+          data-testid="mp-force-start"
+          title="Комната полна, но кто-то не готов — запустить матч принудительно"
+          @click="mp.forceStart()"
+        >
+          Старт в любом случае
         </button>
         <button class="mp-btn mp-btn-ghost" data-testid="mp-leave" @click="mp.leaveRoom()">Покинуть</button>
         <button
@@ -270,7 +231,8 @@ export default defineComponent({
   padding: 8px 12px;
   cursor: pointer;
 }
-.room-head { display: flex; align-items: baseline; gap: 14px; justify-content: center; }
+.room-head { display: flex; align-items: baseline; gap: 14px; justify-content: center; flex-wrap: wrap; }
+.room-name { color: #cfe8ff; font-weight: 700; letter-spacing: 1px; }
 .room-code {
   font-size: 40px;
   font-weight: 900;
@@ -298,6 +260,9 @@ export default defineComponent({
 .badge-idle { color: #8aa; border-color: #556; }
 .badge-off { color: #ff8888; border-color: #ff4444; }
 .badge-me { color: #ffe600; border-color: #ffe600; }
+.badge-out { color: #ff8888; border-color: #ff8888; text-decoration: line-through; }
+.mp-btn-force { border-color: #ffe600; color: #ffe600; }
+.mp-btn-force:hover:not(:disabled) { box-shadow: 0 0 14px rgba(255, 230, 0, 0.4); }
 .mp-results { border: 1px solid rgba(255, 230, 0, 0.4); border-radius: 8px; padding: 8px 12px; }
 .result-row { display: flex; gap: 12px; color: #cfe8ff; }
 .result-place { color: #ffe600; font-weight: 700; }

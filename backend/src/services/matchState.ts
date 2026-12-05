@@ -13,7 +13,7 @@
  */
 import {
   BoardManager, GAME_CONFIG, PieceFactoryProvider, PieceLockPayload, PieceType,
-  PIECE_SHAPES, buildPiece, GarbageArrival,
+  PIECE_SHAPES, buildPiece, GarbageArrival, TargetingMode,
 } from '@neon-tetris/shared'
 import { MP_BALANCE } from '../config/mpBalance'
 import { MP_CONFIG } from '../config/mpConfig'
@@ -35,9 +35,30 @@ export interface GarbageScheduled {
  *  stream, which is exactly what makes a replay's garbage rows drift if they are not logged. */
 export interface GarbageCancelled {
   victimId: string
-  by: 'counteract' | 'immunity' | 'cap'
+  by: 'counteract' | 'immunity' | 'cap' | 'eliminated' | 'no_targets'
   count: number
   rows?: number[][]
+}
+
+/**
+ * Block E (GDD §1.3): an attack whose victim is chosen when it *fires*, not when it is created.
+ * `top` re-reads the survival ranking at fire time (the leader can step aside mid-flight), so the
+ * rows exist but the seat does not until `resolveDueAttacks` picks one.
+ */
+interface PendingAttack {
+  attackerId: string
+  rows: number[][]
+  applyAt: number
+  /** Creation order — a deterministic tie-breaker for the `random` pick. */
+  seq: number
+}
+
+/** One deferred attack that found its victim at fire time (logged as `garbage_scheduled`). */
+export interface ResolvedAttack {
+  attackerId: string
+  victimId: string
+  rows: number[][]
+  applyAt: number
 }
 
 export type LockVerdict =
@@ -87,6 +108,13 @@ export class MatchState {
   private rngUsed = 0
   private readonly rng: () => number
   private readonly verify: boolean
+  /** Block E (GDD §1.3): how an attack picks its victim. Heads-up is always `top`. */
+  private readonly targeting: TargetingMode
+  /** Block E: seats that are out of the match (shortlist/bo4). They are never attacked. */
+  private readonly eliminated = new Set<string>()
+  /** Block E: attacks whose victim is chosen at fire time (`top`/`random`). */
+  private pendingAttacks: PendingAttack[] = []
+  private attackSeq = 0
 
   /**
    * `verify:false` exists for tests that set boards up directly (debugInjectBoard) instead of
@@ -98,6 +126,7 @@ export class MatchState {
     now: () => number,
     rng: () => number = Math.random,
     verify = true,
+    targeting: TargetingMode = 'top',
   ) {
     this.now = now
     // Каждый вызов RNG считается: лог матча несёт это число, и офлайн-реплей сверяет свой расход с
@@ -108,6 +137,7 @@ export class MatchState {
       return rng()
     }
     this.verify = verify
+    this.targeting = targeting
     for (const id of playerIds) {
       const factory = new PieceFactoryProvider({ seed })
       this.sims.set(id, {
@@ -172,6 +202,124 @@ export class MatchState {
     return { delivered: due, cancelled }
   }
 
+  // ====== block E: elimination and deferred attacks (GDD §1.3, §3.2) ======
+
+  /** True when this seat is out of the match (its board keeps existing for the final standings). */
+  isEliminated(playerId: string): boolean {
+    return this.eliminated.has(playerId)
+  }
+
+  /** Seats still in the running match, in join order. */
+  alivePlayers(): string[] {
+    return [...this.sims.keys()].filter((id) => !this.eliminated.has(id))
+  }
+
+  /**
+   * Take a seat out of the match (shortlist/bo4). Everything already flying towards it is
+   * cancelled — a player who is out cannot be attacked, and garbage mid-flight would otherwise
+   * land on a board nobody plays anymore. Its own scheduled attacks die with it.
+   */
+  eliminatePlayer(playerId: string): { cancelledArrivals: GarbageCancelled[]; cancelledAttacks: { attackerId: string; rows: number[][] }[] } {
+    if (this.eliminated.has(playerId) || !this.sims.has(playerId)) {
+      return { cancelledArrivals: [], cancelledAttacks: [] }
+    }
+    this.eliminated.add(playerId)
+    const sp = this.sims.get(playerId)!
+    const cancelledArrivals: GarbageCancelled[] = sp.pending.map((a) => ({
+      victimId: playerId, by: 'eliminated' as const, count: a.rows.length, rows: a.rows,
+    }))
+    sp.pending = []
+    const mine = this.pendingAttacks.filter((a) => a.attackerId === playerId)
+    this.pendingAttacks = this.pendingAttacks.filter((a) => a.attackerId !== playerId)
+    return { cancelledArrivals, cancelledAttacks: mine.map(({ attackerId, rows }) => ({ attackerId, rows })) }
+  }
+
+  /**
+   * Fire every deferred attack whose delay has elapsed: pick the victim *now* (the ranking may
+   * have moved since the lock — that is the whole point of `top`), push the rows onto the victim's
+   * pending queue behind the per-player cap. Resolved attacks are returned for logging; the ones
+   * that found no seat (cap full, everyone else out) are reported as cancelled.
+   */
+  resolveDueAttacks(now: number): { resolved: ResolvedAttack[]; cancelled: GarbageCancelled[] } {
+    const resolved: ResolvedAttack[] = []
+    const cancelled: GarbageCancelled[] = []
+    const due = this.pendingAttacks.filter((a) => a.applyAt <= now)
+    if (!due.length) return { resolved, cancelled }
+    // Fire order: by applyAt, then creation order — the same sequence the offline replay walks.
+    due.sort((a, b) => a.applyAt - b.applyAt || a.seq - b.seq)
+    this.pendingAttacks = this.pendingAttacks.filter((a) => a.applyAt > now)
+    for (const attack of due) {
+      if (this.eliminated.has(attack.attackerId)) {
+        cancelled.push({ victimId: attack.attackerId, by: 'eliminated', count: attack.rows.length, rows: attack.rows })
+        continue
+      }
+      const victimId = this.pickVictim(attack)
+      if (!victimId) {
+        cancelled.push({ victimId: attack.attackerId, by: 'no_targets', count: attack.rows.length, rows: attack.rows })
+        continue
+      }
+      const victim = this.sims.get(victimId)!
+      const room = MP_BALANCE.perPlayerGarbageCap - this.queuedRows(victim)
+      const n = Math.min(attack.rows.length, Math.max(0, room))
+      if (n <= 0) {
+        cancelled.push({ victimId, by: 'cap', count: attack.rows.length, rows: attack.rows })
+        continue
+      }
+      const rows = attack.rows.slice(0, n)
+      victim.pending.push({ rows, applyAt: attack.applyAt })
+      resolved.push({ attackerId: attack.attackerId, victimId, rows, applyAt: attack.applyAt })
+      if (n < attack.rows.length) {
+        cancelled.push({ victimId, by: 'cap', count: attack.rows.length - n, rows: attack.rows.slice(n) })
+      }
+    }
+    return { resolved, cancelled }
+  }
+
+  /**
+   * The victim of a deferred attack, per GDD §1.3:
+   *  - `top`: the current leader by certified lines among the *alive* opponents. When the attacker
+   *    is the leader, excluding it makes the pick fall to #2 — the one rule the GDD spells out
+   *    separately, and one this formulation covers for free.
+   *  - `random`: a uniformly distributed alive opponent. The pick is a hash of the attack's
+   *    identity, *not* a draw from the match RNG: the live server fires on its 250 ms sweep while
+   *    the offline replay fires at lock boundaries, and an RNG call here would interleave
+   *    differently in the two and desync every garbage row that comes after.
+   *  - `all` never reaches here (it queues to every alive opponent at lock time).
+   */
+  private pickVictim(attack: PendingAttack): string | null {
+    const candidates = this.alivePlayers().filter((id) => id !== attack.attackerId)
+    if (!candidates.length) return null
+    if (this.targeting === 'random') {
+      return candidates[this.hashPick(attack) % candidates.length]
+    }
+    // `top` (and the heads-up default): leader by certified lines, join order breaks ties.
+    let best: string | null = null
+    let bestLines = -1
+    for (const id of candidates) {
+      const lines = this.sims.get(id)!.linesCleared
+      if (lines > bestLines) {
+        best = id
+        bestLines = lines
+      }
+    }
+    return best
+  }
+
+  /** FNV-1a over the attack identity: stable across live and replay, and it costs no RNG. */
+  private hashPick(attack: PendingAttack): number {
+    let h = 0x811c9dc5 >>> 0
+    const feed = (s: string): void => {
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i)
+        h = Math.imul(h, 0x01000193) >>> 0
+      }
+    }
+    feed(attack.attackerId)
+    feed(String(attack.applyAt))
+    feed(String(attack.seq))
+    return h >>> 0
+  }
+
   /**
    * Geometry-only fingerprint of a player's replay board (occupancy + certified lines + absorbed
    * garbage rows + step). Colors are deliberately excluded: two boards that differ only in garbage
@@ -212,8 +360,34 @@ export class MatchState {
     return Buffer.from(bytes).toString('base64')
   }
 
+  /**
+   * Block E4 (spectator): the board as colour values, row-major — the same shape the frontend's
+   * shadow boards render. Unlike `boardSnapshot` (1 bit per cell, digest-only) this keeps the colour,
+   * so a spectator joining mid-match sees the real stack instead of an empty or monochrome board.
+   */
+  boardGrid(playerId: string): number[][] {
+    const sp = this.sims.get(playerId)
+    if (!sp) return []
+    const grid: number[][] = []
+    for (let y = 0; y < BOARD_H; y++) {
+      const row: number[] = []
+      for (let x = 0; x < BOARD_W; x++) row.push(sp.board.getCell(x, y).value)
+      grid.push(row)
+    }
+    return grid
+  }
+
   certifiedLines(playerId: string): number | null {
     return this.sims.get(playerId)?.linesCleared ?? null
+  }
+
+  /**
+   * Test-only: set a seat's certified line count directly, so a victim-selection test can stage a
+   * "current leader" without replaying a whole human-quality bag sequence. Not used in production.
+   */
+  debugSetLines(playerId: string, lines: number): void {
+    const sp = this.sims.get(playerId)
+    if (sp) sp.linesCleared = lines
   }
 
   /** Расход RNG этим матчем: пишется в лог, офлайн-реплей сверяет свой. */
@@ -264,6 +438,9 @@ export class MatchState {
   applyLock(playerId: string, lock: PieceLockPayload): LockVerdict {
     const sp = this.sims.get(playerId)
     if (!sp) return { accepted: false, violation: 'player' }
+    // Block E: an eliminated seat has no business in the match anymore. The room server drops
+    // these reports before they ever get here; this is the backstop so a stray frame cannot score.
+    if (this.eliminated.has(playerId)) return { accepted: false, violation: 'player eliminated' }
     const expectedStep = sp.step + 1
     if (lock.globalStep !== expectedStep) {
       const forward = lock.globalStep - expectedStep
@@ -369,26 +546,38 @@ export class MatchState {
     }
 
     // Attack: base lines × combo multiplier (ceil), + perfect-clear bonus; queued per victim
-    // behind the per-player pending cap.
+    // behind the per-player pending cap. Block E (GDD §1.3) splits the queueing by targeting:
+    //  - `all`: every alive opponent gets the full set right away (elimination mid-flight cancels
+    //    what is already in a victim's queue);
+    //  - `top`/`random`: the rows exist now, but the seat is chosen when the attack fires —
+    //    `resolveDueAttacks` picks the leader (or a hashed pick) at that moment, so a player can
+    //    step off first place during the delay and take the garbage with them.
     const base = MP_BALANCE.baseLines[cleared] ?? MP_BALANCE.baseLines[4]
     let lines = Math.ceil(base * MP_BALANCE.comboMultiplier(sp.combo))
     if (perfect) lines += MP_BALANCE.perfectClearBonus
     const applyAt = this.now() + MP_BALANCE.delayFor(cleared, perfect)
     const sentTo: { playerId: string; lines: number; applyAt: number }[] = []
     const scheduled: GarbageScheduled[] = []
-    for (const [victimId, victim] of this.sims) {
-      if (victimId === playerId) continue
-      const room = MP_BALANCE.perPlayerGarbageCap - this.queuedRows(victim)
-      const n = Math.min(lines, Math.max(0, room))
-      if (n <= 0) {
-        cancelled.push({ victimId, by: 'cap', count: lines })
-        continue
+    if (this.targeting === 'all') {
+      for (const [victimId, victim] of this.sims) {
+        if (victimId === playerId || this.eliminated.has(victimId)) continue
+        const room = MP_BALANCE.perPlayerGarbageCap - this.queuedRows(victim)
+        const n = Math.min(lines, Math.max(0, room))
+        if (n <= 0) {
+          cancelled.push({ victimId, by: 'cap', count: lines })
+          continue
+        }
+        const rows = this.makeGarbageRows(n)
+        victim.pending.push({ rows, applyAt })
+        scheduled.push({ victimId, rows, applyAt })
+        sentTo.push({ playerId: victimId, lines: n, applyAt })
+        if (n < lines) cancelled.push({ victimId, by: 'cap', count: lines - n })
       }
-      const rows = this.makeGarbageRows(n)
-      victim.pending.push({ rows, applyAt })
-      scheduled.push({ victimId, rows, applyAt })
-      sentTo.push({ playerId: victimId, lines: n, applyAt })
-      if (n < lines) cancelled.push({ victimId, by: 'cap', count: lines - n })
+    } else {
+      // Deferred: one row set per attack, victim resolved at fire time. The RNG is spent here (in
+      // lock order, exactly like `all`), so the offline replay's stream stays in step.
+      const rows = this.makeGarbageRows(lines)
+      this.pendingAttacks.push({ attackerId: playerId, rows, applyAt, seq: this.attackSeq++ })
     }
     return { accepted: true, cleared, perfect, sentTo, appliedGarbage, scheduled, cancelled }
   }

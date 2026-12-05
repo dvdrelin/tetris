@@ -5,6 +5,19 @@
 // docs/PHASE3_MULTIPLAYER.md.
 import { PieceType } from '../domain/types';
 import type { PieceTrace } from '../engine/game-engine';
+import type { TierId } from '../domain/rating';
+
+// ===== Block E: leagues, targeting, lobby =====
+
+/**
+ * Room league (GDD §3.1). `heads_up` is the 1v1 MVP mode; `shortlist` (4-player last-man-standing)
+ * and `bo4` (round series, first to 3 round wins) arrive with block E. The wire value is carried in
+ * `game_start` and the room snapshot so every client knows which rules the room plays under.
+ */
+export type LeagueType = 'heads_up' | 'shortlist' | 'bo4'
+
+/** Attack targeting (GDD §1.3). Heads-up is always `top` — there is only one opponent. */
+export type TargetingMode = 'top' | 'all' | 'random'
 
 // ===== Client → Server =====
 
@@ -20,6 +33,10 @@ export enum ClientMsgType {
   PieceLock = 'piece_lock', // handled (validated) from block D; the server accepts it once playing
   Ping = 'ping',            // app-level keepalive + clock offset (browser WS has no protocol ping)
   ConnTest = 'conn_test',   // room-side link probe: the server acks each frame, client counts losses
+  /** Block E: host starts anyway after the ready-check timeout (GDD §3.3). */
+  ForceStart = 'force_start',
+  /** Block E4: watch a room without taking a seat (04_SPECTATOR_MODE.md). Read-only. */
+  SpectateRoom = 'spectate_room',
 }
 
 /**
@@ -36,6 +53,16 @@ export interface CreateRoomPayload {
   name: string;
   /** MVP heads-up is 1v1; 2 keeps the door open for 4-player rooms later (GDD §3). */
   maxPlayers?: number;
+  /** Block E: the room's display name (host-set, ≤32 chars). Server default: `Комната <code>`. */
+  roomName?: string;
+  /** Block E: league the room plays under. Default `heads_up`; shortlist/bo4 rooms wait for their rules. */
+  league?: LeagueType;
+  /** Block E: attack targeting for 4-player rooms. Heads-up forces `top` (GDD §1.3). */
+  targeting?: TargetingMode;
+  /** Block E: optional 4-digit password (GDD room card 🔒). Never sent back to clients. */
+  password?: string;
+  /** Block E: the joiner's persistent anonymous profile id (localStorage), for ratings later. */
+  profileId?: string;
   client?: ClientInfoPayload;
 }
 
@@ -43,6 +70,10 @@ export interface JoinRoomPayload {
   /** Room code as shown to the host (case-insensitive on the wire, normalized by the server). */
   code: string;
   name: string;
+  /** Block E: required only when the room was created with a password. */
+  password?: string;
+  /** Block E: the joiner's persistent anonymous profile id. */
+  profileId?: string;
   client?: ClientInfoPayload;
 }
 
@@ -50,6 +81,20 @@ export interface RejoinRoomPayload {
   code: string;
   /** Rejoin token issued on the original join (block C stores it for reconnects). */
   token: string;
+  client?: ClientInfoPayload;
+}
+
+/**
+ * Block E4 (04_SPECTATOR_MODE.md): watch a room without a seat. The server admits the connection
+ * as a spectator (capped per room, password-gated like players) and streams the same relay events
+ * players get — but the spectator can send no gameplay and no chat.
+ */
+export interface SpectateRoomPayload {
+  code: string;
+  /** Display name for the spectator (logged only; spectators hold no seat). */
+  name?: string;
+  /** Required only when the room was created with a password. */
+  password?: string;
   client?: ClientInfoPayload;
 }
 
@@ -187,7 +232,9 @@ export type ClientMessage =
   | { type: ClientMsgType.Surrender; payload?: SurrenderPayload }
   | { type: ClientMsgType.PieceLock; payload: PieceLockPayload }
   | { type: ClientMsgType.Ping; payload?: PingPayload }
-  | { type: ClientMsgType.ConnTest; payload: ConnTestPayload };
+  | { type: ClientMsgType.ConnTest; payload: ConnTestPayload }
+  | { type: ClientMsgType.ForceStart; payload?: Record<string, never> }
+  | { type: ClientMsgType.SpectateRoom; payload: SpectateRoomPayload };
 
 // ===== Server → Client =====
 
@@ -203,8 +250,16 @@ export enum ServerMsgType {
   GarbageApplied = 'garbage_applied', // rows a player just absorbed — keeps the shadow boards honest
   GarbageArrive = 'garbage_arrive', // server-scheduled attack rows against this player
   OpponentDropped = 'opponent_dropped', // a seat lost its socket mid-match; the seat is held for a rejoin
+  /** Block E (shortlist/bo4): a player is out of the running match; the rest keep playing. */
+  PlayerEliminated = 'player_eliminated',
+  /** Block E3 (bo4): a round of the series ended — who won it and the running series score. */
+  RoundOver = 'round_over',
+  /** Block E3 (bo4): a break between rounds — when the next one starts (series continues). */
+  BreakStart = 'break_start',
   ResyncRequest = 'resync_request', // your step counter is ahead: retransmit the missing piece_locks
   MatchOver = 'match_over',
+  /** Block E4: one-shot state for a spectator that just joined — room, live boards, match clock. */
+  SpectatorWelcome = 'spectator_welcome',
   Pong = 'pong',
   ConnTestAck = 'conn_test_ack', // one ack per probe frame, with the server's counters for this socket
   Error = 'error',
@@ -220,6 +275,10 @@ export interface RoomPlayerRef {
   connected: boolean;
   /** Seat assigned at join (0-based); stable for the life of the room. */
   playerIndex: number;
+  /** Block E: the seat's persistent anonymous profile id (absent for legacy clients). */
+  profileId?: string;
+  /** Block E (shortlist/bo4): the seat is out of the running match. */
+  eliminated?: boolean;
 }
 
 export interface RoomSnapshot {
@@ -229,6 +288,86 @@ export interface RoomSnapshot {
   players: RoomPlayerRef[];
   /** Last ~20 room-chat messages, oldest first (a late joiner sees context). */
   chat: ChatMessagePayload[];
+  /** Block E: the room's display name (host-set or `Комната <code>`). */
+  name: string;
+  /** Block E: league the room plays under. */
+  league: LeagueType;
+  /** Block E: attack targeting (heads-up is always `top`). */
+  targeting: TargetingMode;
+  /** Block E: true when the room was created with a password (the password itself never travels). */
+  locked: boolean;
+  /**
+   * Block E (GDD §3.3): the room has been full for the ready-check timeout and nobody is ready —
+   * the host may now start anyway (`force_start`).
+   */
+  canForceStart: boolean;
+  /**
+   * Block E3 (bo4): the running series state, so a rejoining client can rebuild the scoreboard.
+   * Absent for single-round leagues and before the first round.
+   */
+  series?: RoomSeriesState;
+  /** Block E4: how many spectators are watching this room right now (capped per room). */
+  spectators?: number;
+}
+
+/** Block E3 (bo4): the series scoreboard carried on the room snapshot. */
+export interface RoomSeriesState {
+  /** The round in progress (or the last one played); 1-based. */
+  round: number;
+  /** Rounds won per playerId. */
+  wins: Record<string, number>;
+  /** Certified lines summed across rounds, per playerId. */
+  lines: Record<string, number>;
+  /** Round wins needed to take the series (backend `bo4WinsNeeded`). */
+  winsNeeded: number;
+  /** Maximum rounds the series can last (backend `bo4MaxRounds`). */
+  maxRounds: number;
+}
+
+/** Block E4: one player's current board, so a joining spectator sees the live stack (not an empty one). */
+export interface SpectatorBoardState {
+  playerId: string;
+  /** Cell colour values, row-major (`0` = empty); the same shape the shadow boards render. */
+  board: number[][];
+  linesCleared: number;
+  eliminated: boolean;
+}
+
+/** The live clock of the running match, minus the seed — a spectator renders from board state. */
+export interface SpectatorMatchInfo {
+  startTime: number;
+  timeLimitSec: number;
+  league: LeagueType;
+  /** bo4 only: which round of the series is running. */
+  round?: number;
+}
+
+/**
+ * Block E4 (04_SPECTATOR_MODE.md): everything a spectator needs the moment it joins — the room
+ * snapshot (roster, phase, chat history), the running match clock (if any), every player's current
+ * board, and the bo4 series score. After this the server streams the same relay events players get.
+ */
+export interface SpectatorWelcomePayload {
+  room: RoomSnapshot;
+  /** Null while the room sits in the lobby or after the match is over. */
+  match: SpectatorMatchInfo | null;
+  boards: SpectatorBoardState[];
+  series?: RoomSeriesState | null;
+}
+
+/** One row of the public lobby list (GET /api/mp/rooms). No passwords, no player ids. */
+export interface RoomListItem {
+  code: string;
+  name: string;
+  league: LeagueType;
+  targeting: TargetingMode;
+  locked: boolean;
+  players: number;
+  maxPlayers: number;
+  phase: RoomPhase;
+  hostName: string;
+  /** Block E4: current spectator count (shown as «👁 N» on the lobby card). */
+  spectators?: number;
 }
 
 export interface RoomCreatedPayload {
@@ -285,10 +424,59 @@ export interface GameStartPayload {
   /** Wall-clock ms when the round must start; clients align their tick clocks to it. */
   startTime: number;
   playerIndex: number; // recipient-specific
-  league: 'heads_up';
+  /** Block E: the league this match runs under. */
+  league: LeagueType;
+  /**
+   * Block E: the match clock in seconds for this league (heads-up 180, shortlist 300, bo4 round 90).
+   * The client shows a countdown and the server is the one that ends the match on it.
+   */
+  timeLimitSec: number;
+  /** Block E3 (bo4): which round of the series this is (1-based). Absent for single-round leagues. */
+  round?: number;
 }
 
-export type MatchOverReason = 'surrender' | 'forfeit' | 'survival' | 'points' | 'topout';
+export type MatchOverReason = 'surrender' | 'forfeit' | 'survival' | 'points' | 'topout' | 'last_standing';
+
+/** Why a seat left a multi-player (shortlist/bo4) match while the rest kept playing. */
+export type EliminationReason = 'topout' | 'surrender' | 'reload' | 'left' | 'disconnect' | 'invalid_move';
+
+export interface PlayerEliminatedPayload {
+  playerId: string;
+  name: string;
+  reason: EliminationReason;
+  /** Survivors still in the match (shortlist/bo4); empty once the match is decided. */
+  survivors: string[];
+}
+
+/** How a bo4 round ended: the last seat standing, or the clock ran out (top scorer won). */
+export type RoundOverReason = 'last_standing' | 'survival';
+
+/**
+ * Block E3 (bo4): one round of the series is over. `winnerId` is the seat that took the round
+ * (null on a dead heat at the time limit); `wins`/`lines` are the running series totals after
+ * this round, keyed by playerId — the client keeps its scoreboard honest between rounds.
+ */
+export interface RoundOverPayload {
+  round: number;
+  winnerId: string | null;
+  reason: RoundOverReason;
+  wins: Record<string, number>;
+  lines: Record<string, number>;
+}
+
+/**
+ * Block E3 (bo4): the series is not decided yet — a short break precedes the next round.
+ * `nextRoundAt` is the wall-clock ms when the next `game_start` arrives.
+ */
+export interface BreakStartPayload {
+  /** The round that just ended. */
+  round: number;
+  /** The round that is coming. */
+  nextRound: number;
+  nextRoundAt: number;
+  wins: Record<string, number>;
+  lines: Record<string, number>;
+}
 
 /**
  * What actually happened behind the rule verdict. `reason` says how the rules scored it (who
@@ -357,6 +545,19 @@ export interface ResyncRequestPayload {
   deadline: number;
 }
 
+/**
+ * Block E5: the per-seat rating delta attached to a MatchResult for seats that carry a profileId.
+ * Absent for unrated seats (no profile) and for spectators. `tier` is the post-match snapshot.
+ */
+export interface PlayerMatchRating {
+  mmrDelta: number;
+  newMmr: number;
+  tier: TierId;
+  expGained: number;
+  newLevel: number;
+  levelUp: boolean;
+}
+
 export interface MatchResult {
   playerId: string;
   name: string;
@@ -365,6 +566,10 @@ export interface MatchResult {
   /** Engine counters reported at `piece_lock` time until block D certifies them. */
   score: number;
   lines: number;
+  /** Block E3 (bo4): rounds won across the series. Absent for single-round leagues. */
+  wins?: number;
+  /** Block E5: rating/EXP delta. Absent when the seat has no profile or rating is disabled. */
+  rating?: PlayerMatchRating;
 }
 
 export interface MatchOverPayload {
@@ -386,6 +591,8 @@ export enum MpErrorCode {
   RoomNotFound = 'room_not_found',
   BadToken = 'bad_token',
   RoomFull = 'room_full',
+  /** Block E: the room has a password and the join carried none or the wrong one. */
+  RoomLocked = 'room_locked',
   BadPhase = 'bad_phase',
   NotInRoom = 'not_in_room',
   BadMessage = 'bad_message', // unknown type / malformed payload
@@ -421,8 +628,12 @@ export type ServerMessage =
   | { type: ServerMsgType.GarbageArrive; payload: GarbageArrivePayload }
   | { type: ServerMsgType.GarbageApplied; payload: GarbageAppliedPayload }
   | { type: ServerMsgType.OpponentDropped; payload: OpponentDroppedPayload }
+  | { type: ServerMsgType.PlayerEliminated; payload: PlayerEliminatedPayload }
+  | { type: ServerMsgType.RoundOver; payload: RoundOverPayload }
+  | { type: ServerMsgType.BreakStart; payload: BreakStartPayload }
   | { type: ServerMsgType.ResyncRequest; payload: ResyncRequestPayload }
   | { type: ServerMsgType.MatchOver; payload: MatchOverPayload }
+  | { type: ServerMsgType.SpectatorWelcome; payload: SpectatorWelcomePayload }
   | { type: ServerMsgType.Pong; payload: PongPayload }
   | { type: ServerMsgType.ConnTestAck; payload: ConnTestAckPayload }
   | { type: ServerMsgType.Error; payload: MpErrorPayload };

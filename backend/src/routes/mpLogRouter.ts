@@ -32,7 +32,9 @@ export function createMpLogRouter(store: MatchLogStore, options: MpLogRouterOpti
   const router = Router()
   const token = (options.adminToken ?? '').trim()
 
-  router.use((req: Request, res: Response, next: NextFunction) => {
+  // The guard belongs to the match-log API only: it is scoped to /matches so other /api/mp
+  // endpoints (block E: the public room list) are not held behind MP_ADMIN_TOKEN.
+  router.use('/matches', (req: Request, res: Response, next: NextFunction) => {
     if (!token) {
       res.status(503).json({ error: 'mp_logs_disabled', hint: 'set MP_ADMIN_TOKEN in the backend environment' })
       return
