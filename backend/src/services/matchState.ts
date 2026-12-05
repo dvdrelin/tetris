@@ -13,7 +13,7 @@
  */
 import {
   BoardManager, GAME_CONFIG, PieceFactoryProvider, PieceLockPayload, PieceType,
-  PIECE_SHAPES, buildPiece, GarbageArrival, TargetingMode,
+  PIECE_SHAPES, buildPiece, GarbageArrival, TargetingMode, CLEAR_SCORES,
 } from '@neon-tetris/shared'
 import { MP_BALANCE } from '../config/mpBalance'
 import { MP_CONFIG } from '../config/mpConfig'
@@ -99,6 +99,8 @@ interface SimPlayer {
   lastPerfectAt: number
   /** Certified clears observed by the server itself — feeds MatchResult.lines. */
   linesCleared: number
+  /** Block H (§1.1): certified clear points — 1/3/6/12 per clear, summed across locks. */
+  clearScore: number
   /** Block G (docs/PLAN_BLOCK_G.md): per-player counters certified by the replay. */
   perfectClears: number
   /** Garbage rows this player actually delivered to victims (cap-trimmed; cancelled ones excluded). */
@@ -121,6 +123,9 @@ export class MatchState {
   /** Block E: attacks whose victim is chosen at fire time (`top`/`random`). */
   private pendingAttacks: PendingAttack[] = []
   private attackSeq = 0
+  /** Block H (§1.1 ElimBonus): the last attacker whose resolved attack entered this victim's
+   *  pending queue — read at top-out time to attribute the +20 (decision 2, PLAN_BLOCK_H). */
+  private lastAttackerByVictim = new Map<string, string>()
 
   /**
    * `verify:false` exists for tests that set boards up directly (debugInjectBoard) instead of
@@ -158,6 +163,7 @@ export class MatchState {
         appliedRows: 0,
         lastPerfectAt: Number.NEGATIVE_INFINITY,
         linesCleared: 0,
+        clearScore: 0,
         perfectClears: 0,
         rowsSent: 0,
         rowsNullified: 0,
@@ -277,6 +283,8 @@ export class MatchState {
       }
       const rows = attack.rows.slice(0, n)
       victim.pending.push({ rows, applyAt: attack.applyAt })
+      // Block H: ElimBonus attribution — the last attacker behind the garbage that reached the victim.
+      this.lastAttackerByVictim.set(victimId, attack.attackerId)
       resolved.push({ attackerId: attack.attackerId, victimId, rows, applyAt: attack.applyAt })
       // Block G: only rows that actually reached the victim count for the attacker (the cap-cut
       // remainder below was never sent). The attacker sim always exists — elimination cancels
@@ -406,6 +414,17 @@ export class MatchState {
 
   certifiedAttacksNullified(playerId: string): number | null {
     return this.sims.get(playerId)?.rowsNullified ?? null
+  }
+
+  /** Block H (§1.1): certified clear points (1/3/6/12 per clear), summed by the replay. */
+  certifiedClearScore(playerId: string): number | null {
+    return this.sims.get(playerId)?.clearScore ?? null
+  }
+
+  /** Block H (§1.1 ElimBonus): the attacker whose resolved attack last entered this seat's
+   *  pending queue; null when no garbage ever targeted the seat (or the seat is unknown). */
+  lastGarbageAttacker(victimId: string): string | null {
+    return this.lastAttackerByVictim.get(victimId) ?? null
   }
 
   certifiedLines(playerId: string): number | null {
@@ -555,6 +574,7 @@ export class MatchState {
 
     sp.step += 1
     sp.linesCleared += cleared
+    sp.clearScore += CLEAR_SCORES[Math.min(cleared, CLEAR_SCORES.length - 1)] // block H: §1.1 clear points (1/3/6/12)
     if (this.verify) sp.spawned = sp.factory.nextPieceType()
 
     if (cleared === 0) {
@@ -604,6 +624,7 @@ export class MatchState {
         }
         const rows = this.makeGarbageRows(n)
         victim.pending.push({ rows, applyAt })
+        this.lastAttackerByVictim.set(victimId, playerId) // block H: ElimBonus attribution ('all' targeting)
         scheduled.push({ victimId, rows, applyAt })
         sentTo.push({ playerId: victimId, lines: n, applyAt })
         sp.rowsSent += n // block G: only rows that actually landed count (cap-cut overflow is cancelled below)

@@ -6,6 +6,7 @@ export * from './config/game-config';
 export * from './cqrs/commands';
 export * from './cqrs/queries';
 export * from './domain/board';
+export * from './domain/matchScore';
 export * from './domain/pieces';
 export * from './domain/player-name';
 export * from './domain/player-profile';
