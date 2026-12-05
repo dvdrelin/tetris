@@ -1,5 +1,5 @@
 {
-  "$schema": "Neon Tetris Server Configuration v1.0",
+  "$schema": "./game-config.schema.json",
   "description": "Дизайн-источник всех балансных чисел MP-матча. В рантайме НЕ загружается: боевой бэкенд использует скомпилированное зеркало backend/src/config/mpBalance.ts — при изменении баланса править оба файла и гонять тесты",
   "version": "1.0.0",
 
