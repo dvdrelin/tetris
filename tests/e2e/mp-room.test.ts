@@ -83,6 +83,15 @@ test('room lifecycle across two browsers', async ({ browser }) => {
     await expect(pageA.getByTestId('mp-over-reason')).toHaveText('Вы сдались')
     await expect(pageB.getByTestId('mp-over-reason')).toHaveText('Соперник нажал «Сдаться»')
 
+    // --- block E5: both rated seats see their own delta on the verdict. Fresh browser contexts get
+    //     fresh anonymous profiles, so both start at MMR 1000: heads-up K=48 pays ±24 exactly. ---
+    await expect(pageB.getByTestId('mp-over-rating')).toBeVisible()
+    await expect(pageB.getByTestId('mp-over-mmr')).toContainText('+24')
+    await expect(pageA.getByTestId('mp-over-rating')).toBeVisible()
+    await expect(pageA.getByTestId('mp-over-mmr')).toContainText('-24')
+    await expect(pageB.getByTestId('mp-over-exp')).toContainText('100 EXP')
+    await expect(pageA.getByTestId('mp-over-exp')).toContainText('60 EXP')
+
     // --- back to the room: the lobby shows the finished-match results ---
     await pageA.getByTestId('mp-to-room').click()
     await expect(pageA.getByTestId('mp-results')).toBeVisible()

@@ -18,6 +18,7 @@ import { randomUUID, randomInt } from 'crypto'
 import {
   ClientMsgType, ClientMessage, ServerMessage, ServerMsgType, MpErrorCode,
   RoomPhase, RoomSnapshot, ChatMessagePayload, MatchOverReason, MatchOverDetail, MatchResult,
+  PlayerMatchRating,
   PieceLockPayload, PieceType, ConnTestPayload, ConnTestAckPayload, ConnTransportStats, MpErrorPayload,
   ClientInfoPayload, PieceTrace, ClientDiagPayload, PIECE_SHAPES, GAME_CONFIG,
   normalizeRoomCode, normalizePlayerName,
@@ -30,6 +31,7 @@ import { MP_BALANCE } from '../config/mpBalance'
 import { BOOT_ID, RUNTIME_VERSION } from '../config/runtime'
 import { MatchState } from '../services/matchState'
 import { MatchLogStore } from '../services/matchLog'
+import { ProfileService } from '../services/profileService'
 
 /** Minimal surface of a `ws` WebSocket used by the room logic (readyState 1 = OPEN). */
 export interface ClientSocket {
@@ -113,6 +115,11 @@ interface Room {
    */
   matchStartAt: number | null
   matchLimitSec: number | null
+  /**
+   * Block E5 (bo4): when the *series* began (round 1), so the series-length EXP bonus can be
+   * measured across all its rounds and breaks. Null for single-round leagues and between series.
+   */
+  seriesStartAt: number | null
 }
 
 export interface RoomServerOptions {
@@ -127,6 +134,12 @@ export interface RoomServerOptions {
    * host's «Старт в любом случае» unlocks. 0 disables the force-start path. Default: MP_CONFIG.
    */
   readyCheckTimeoutMs?: number
+  /**
+   * Block E5: the player profile store. When present, every finished match (or bo4 series) rates
+   * its seats and the rating delta rides back on `match_over`. Default: null (rating disabled), so
+   * unit tests stay silent and a missing store never breaks a match.
+   */
+  profileService?: ProfileService
 }
 
 export class RoomServer {
@@ -161,6 +174,8 @@ export class RoomServer {
   private readonly readyCheckTimeoutMs: number
   /** Per-match JSONL diagnostics (see services/matchLog.ts). */
   private readonly matchLog: MatchLogStore
+  /** Block E5: player profile store (rating/EXP). Null disables rating (tests, no store). */
+  private readonly profileService: ProfileService | null
 
   constructor(options: RoomServerOptions = {}) {
     this.now = options.now ?? (() => Date.now())
@@ -168,6 +183,7 @@ export class RoomServer {
     this.readyCheckTimeoutMs = options.readyCheckTimeoutMs ?? MP_CONFIG.readyCheckTimeoutMs
     this.seedFn = options.seed ?? (() => randomInt(0, 2 ** 32)) // uint32 per GDD §2.2
     this.matchLog = options.matchLog ?? new MatchLogStore({ enabled: false })
+    this.profileService = options.profileService ?? null
     this.msgLimiter = new RateLimiter({
       windowMs: MP_CONFIG.msgWindowMs,
       max: MP_CONFIG.msgMaxPerWindow,
@@ -332,6 +348,7 @@ export class RoomServer {
       spectators: new Set(),
       matchStartAt: null,
       matchLimitSec: null,
+      seriesStartAt: null,
     }
     const slot = this.addPlayer(room, ws, name, true, this.clientStamp(payload?.client), sanitizeProfileId(payload?.profileId))
     this.rooms.set(code, room)
@@ -950,6 +967,9 @@ export class RoomServer {
       room.seriesWins.clear()
       room.seriesLines.clear()
       room.betweenRounds = false
+      // Block E5: the series clock starts here (round 1); endSeries measures the EXP duration bonus
+      // across the whole series, not just its last round.
+      room.seriesStartAt = this.now()
       return this.startRound(room)
     }
 
@@ -1165,6 +1185,10 @@ export class RoomServer {
     }
     const winner = this.seriesWinner(room)
     const results = this.seriesResults(room)
+    // Block E5: the bo4 series is rated as a whole (approved): one K=24 update per series, placement
+    // = series standing, EXP once. Duration spans every round and break (seriesStartAt → now).
+    const seriesDurationMs = room.seriesStartAt !== null ? this.now() - room.seriesStartAt : 0
+    this.rateMatch(room, results, seriesDurationMs)
     this.matchLog.event(room.code, 'series_over', winner?.id, {
       rounds: room.round,
       winnerId: winner?.id ?? null,
@@ -1186,6 +1210,7 @@ export class RoomServer {
     // Block E4: spectators see the series verdict too.
     room.matchStartAt = null
     room.matchLimitSec = null
+    room.seriesStartAt = null
     for (const s of room.spectators) {
       this.send(s, {
         type: ServerMsgType.MatchOver,
@@ -1337,6 +1362,46 @@ export class RoomServer {
     }
   }
 
+  /**
+   * Block E5: rate a finished match (or bo4 series) and attach the per-seat rating delta to the
+   * results that ride back on `match_over`. Seats without a profileId are not rated; with no profile
+   * store wired (unit tests, rating disabled) the results pass through untouched. Called *before*
+   * the match log so the JSONL carries the rating history too.
+   */
+  private rateMatch(room: Room, results: MatchResult[], durationMs: number): void {
+    if (!this.profileService || results.length === 0) return
+    const profileById = new Map(room.players.map((p) => [p.id, p.profileId]))
+    const participants = results.map((r) => ({
+      playerId: r.playerId,
+      profileId: profileById.get(r.playerId),
+      name: r.name,
+      placement: r.placement,
+      lines: r.lines,
+    }))
+    const updates = this.profileService.applyMatchResults({
+      league: room.league,
+      // A match that ends during the start countdown (or under a test clock that never advances)
+      // can report a negative span; the duration EXP bonus only cares about "over 2 minutes".
+      durationMs: Math.max(0, durationMs),
+      participants,
+    })
+    if (updates.length === 0) return
+    const ratingById = new Map(updates.map((u) => [u.playerId, u]))
+    for (const r of results) {
+      const u = ratingById.get(r.playerId)
+      if (!u) continue
+      const rating: PlayerMatchRating = {
+        mmrDelta: u.mmrDelta,
+        newMmr: u.newMmr,
+        tier: u.tier,
+        expGained: u.expGained,
+        newLevel: u.newLevel,
+        levelUp: u.levelUp,
+      }
+      r.rating = rating
+    }
+  }
+
   private matchOver(room: Room, reason: MatchOverReason, winner: PlayerSlot | null, detail?: MatchOverDetail): void {
     if (room.phase === 'over') return
     room.phase = 'over'
@@ -1378,6 +1443,10 @@ export class RoomServer {
       score: 0,
       lines: state?.certifiedLines(p.id) ?? p.reportedLines,
     }))
+    // Block E5: rate the match (heads-up/shortlist) before it rides to the log and the wire. The
+    // duration is measured from the nominal start (the countdown target), i.e. actual play time.
+    const durationMs = room.matchStartAt !== null ? this.now() - room.matchStartAt : 0
+    this.rateMatch(room, results, durationMs)
     this.matchLog.event(room.code, 'match_over', winner?.id, {
       reason,
       detail,
@@ -1457,6 +1526,8 @@ export class RoomServer {
     // Block E4: the match clock is reset with the room.
     room.matchStartAt = null
     room.matchLimitSec = null
+    // Block E5: a rematch is a fresh series — the series clock resets with it.
+    room.seriesStartAt = null
     if (room.breakTimer) {
       clearTimeout(room.breakTimer)
       room.breakTimer = null

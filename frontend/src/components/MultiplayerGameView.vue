@@ -128,6 +128,14 @@ export default defineComponent({
     // We lost the server while the match is still ours to play: say so instead of freezing.
     const connectionLost = computed(() => Boolean(mp.match) && !mp.matchOverInfo && !mp.connected)
 
+    // ----- block E5: this seat's rating delta on the verdict -----
+    /** My own result row; null while spectating (myId is null) or before the verdict lands. */
+    const myResult = computed(() =>
+      mp.matchOverInfo?.results.find((r) => r.playerId === mp.myId) ?? null,
+    )
+    /** The rating delta for my row — absent when the seat has no profile (unrated). */
+    const myRating = computed(() => myResult.value?.rating ?? null)
+
     // ----- block E: match clock, elimination and the always-visible survival ranking -----
     /** True once this seat has been taken out of the running match (shortlist/bo4). */
     const iAmEliminated = computed(() => mp.myEliminatedReason !== null)
@@ -318,6 +326,7 @@ export default defineComponent({
       mp, ownCanvas, countdown, opponents, surrenderClick, emit, GAME_CONFIG, OPP_CELL,
       QUICK_PHRASES, quick, quickReadyAt, phraseToast,
       overReasonText, dropCountdown, connectionLost,
+      myResult, myRating,
       iAmEliminated, matchTimerText, standings,
       roundText, breakCountdown, roundOverText, seriesRows,
     }
@@ -382,6 +391,15 @@ export default defineComponent({
           <span class="over-place">#{{ r.placement }}</span> {{ r.name }}
           <span v-if="r.wins !== undefined" class="over-wins">{{ r.wins }} поб.</span>
           <span class="over-lines">{{ r.lines }} лин.</span>
+        </div>
+        <!-- Block E5: this seat's rating delta (absent when unrated or spectating). -->
+        <div v-if="myRating" class="over-rating" data-testid="mp-over-rating">
+          <div class="over-rating-mmr" data-testid="mp-over-mmr">
+            MMR {{ myRating.mmrDelta >= 0 ? '+' : '' }}{{ Math.round(myRating.mmrDelta) }} → {{ myRating.newMmr }}
+          </div>
+          <div class="over-rating-exp" data-testid="mp-over-exp">
+            +{{ myRating.expGained }} EXP · уровень {{ myRating.newLevel }}<span v-if="myRating.levelUp"> 🎉</span>
+          </div>
         </div>
         <button class="mp-btn" data-testid="mp-to-room" @click="emit('room')">В комнату</button>
       </div>
@@ -557,6 +575,14 @@ export default defineComponent({
 .over-place { color: #ffe600; font-weight: 700; }
 .over-wins { color: #00f5ff; margin-left: 6px; font-weight: 700; }
 .over-lines { color: #8aa; margin-left: 6px; }
+.over-rating {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(0, 245, 255, 0.25);
+  text-align: center;
+}
+.over-rating-mmr { color: #b9a6ff; font-weight: 700; font-variant-numeric: tabular-nums; }
+.over-rating-exp { color: #8fd6ff; font-size: 13px; margin-top: 2px; }
 .side { display: flex; flex-direction: column; gap: 10px; min-width: 150px; }
 .room-code-mini { text-align: center; letter-spacing: 4px; color: #ffe600; font-weight: 900; margin-bottom: 6px; }
 .stat { display: flex; justify-content: space-between; border: 1px solid rgba(0, 245, 255, 0.25); border-radius: 6px; padding: 6px 10px; }

@@ -5,6 +5,7 @@
 // docs/PHASE3_MULTIPLAYER.md.
 import { PieceType } from '../domain/types';
 import type { PieceTrace } from '../engine/game-engine';
+import type { TierId } from '../domain/rating';
 
 // ===== Block E: leagues, targeting, lobby =====
 
@@ -544,6 +545,19 @@ export interface ResyncRequestPayload {
   deadline: number;
 }
 
+/**
+ * Block E5: the per-seat rating delta attached to a MatchResult for seats that carry a profileId.
+ * Absent for unrated seats (no profile) and for spectators. `tier` is the post-match snapshot.
+ */
+export interface PlayerMatchRating {
+  mmrDelta: number;
+  newMmr: number;
+  tier: TierId;
+  expGained: number;
+  newLevel: number;
+  levelUp: boolean;
+}
+
 export interface MatchResult {
   playerId: string;
   name: string;
@@ -554,6 +568,8 @@ export interface MatchResult {
   lines: number;
   /** Block E3 (bo4): rounds won across the series. Absent for single-round leagues. */
   wins?: number;
+  /** Block E5: rating/EXP delta. Absent when the seat has no profile or rating is disabled. */
+  rating?: PlayerMatchRating;
 }
 
 export interface MatchOverPayload {

@@ -9,6 +9,10 @@ import {
 } from '@neon-tetris/shared'
 import { RoomServer, ClientSocket } from '../../src/servers/roomServer'
 import { MP_CONFIG } from '../../src/config/mpConfig'
+import { ProfileService } from '../../src/services/profileService'
+import { mkdtempSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
 
 // A lock the server replay will accept: the first piece of the room's seeded bag, resting on
 // the floor of an empty board (support + bounds satisfied, nothing clears).
@@ -968,5 +972,124 @@ describe('block E4: spectators', () => {
     // The spectator receives the same MatchOver (read-only) and the clock stops.
     expect(spec.lastOf(ServerMsgType.MatchOver)).toBeTruthy()
     expect(host.ws.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('over')
+  })
+})
+
+// ===== Block E5: rating integration (RoomServer + ProfileService) =====
+
+describe('block E5: rating rides on match_over', () => {
+  function ratingServer(): { server: RoomServer; profiles: ProfileService; cleanup: () => void } {
+    const dir = mkdtempSync(join(tmpdir(), 'neon-room-rating-'))
+    const profiles = new ProfileService({ dbPath: join(dir, 'players.json') })
+    const server = new RoomServer({ now, graceMs: 5_000, profileService: profiles })
+    return { server, profiles, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+  }
+
+  /** Two seats with profile ids, both ready, match running. Returns the sockets + the room code. */
+  function ratedMatch(server: RoomServer, hostId: string, guestId: string) {
+    const host = connect(server)
+    host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', profileId: hostId } })
+    const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const guest = connect(server)
+    guest.emitMessage({ type: ClientMsgType.JoinRoom, payload: { code, name: 'Guest', profileId: guestId } })
+    guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    host.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    return { host, guest, code }
+  }
+
+  test('a finished heads-up match rates both seats; the delta rides on match_over and persists', () => {
+    const { server, profiles, cleanup } = ratingServer()
+    try {
+      const { host, guest } = ratedMatch(server, 'pid-host', 'pid-guest')
+      expect(host.lastOf(ServerMsgType.GameStart)).toBeTruthy()
+
+      guest.emitMessage({ type: ClientMsgType.Surrender })
+      const over = host.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.reason).toBe('surrender')
+      const results = over.payload.results
+      expect(results).toHaveLength(2)
+      const winner = results.find((r: any) => r.placement === 1)
+      const loser = results.find((r: any) => r.placement === 2)
+
+      // Both seats carried a profileId, so both are rated.
+      expect(winner.rating).toBeTruthy()
+      expect(loser.rating).toBeTruthy()
+      // Heads-up, equal MMR 1000, K=48: winner +24, loser -24 (rating conserved).
+      expect(winner.rating.mmrDelta).toBeCloseTo(24, 5)
+      expect(loser.rating.mmrDelta).toBeCloseTo(-24, 5)
+      expect(winner.rating.newMmr).toBeCloseTo(1024, 5)
+      expect(loser.rating.newMmr).toBeCloseTo(976, 5)
+      expect(winner.rating.expGained).toBe(100)
+      expect(loser.rating.expGained).toBe(60)
+      expect(winner.rating.tier).toBe('silver_1')
+      expect(winner.rating.newLevel).toBe(1)
+
+      // The store advanced too.
+      expect(profiles.getProfile('pid-host')?.mmr).toBeCloseTo(1024, 5)
+      expect(profiles.getProfile('pid-guest')?.mmr).toBeCloseTo(976, 5)
+      expect(profiles.getProfile('pid-host')?.wins).toBe(1)
+      expect(profiles.getProfile('pid-host')?.gamesPlayed).toBe(1)
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('seats without a profileId are not rated (no rating field, no store writes)', () => {
+    const { server, profiles, cleanup } = ratingServer()
+    try {
+      const { host, guest } = ratedMatch(server, '', '')
+      guest.emitMessage({ type: ClientMsgType.Surrender })
+      const over = host.lastOf(ServerMsgType.MatchOver)
+      for (const r of over.payload.results) {
+        expect(r.rating).toBeUndefined()
+      }
+      // No profiles were created for the anonymous seats.
+      expect(profiles.getTopPlayers(10)).toHaveLength(0)
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('a bo4 series is rated once, at the series verdict', () => {
+    jest.useFakeTimers()
+    const { server, profiles, cleanup } = ratingServer()
+    try {
+      const host = connect(server)
+      host.emitMessage({
+        type: ClientMsgType.CreateRoom,
+        payload: { name: 'Host', profileId: 'pid-host', league: 'bo4' },
+      })
+      const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+      const hostId = host.lastOf(ServerMsgType.RoomCreated).payload.playerId
+      const guest = connect(server)
+      guest.emitMessage({ type: ClientMsgType.JoinRoom, payload: { code, name: 'Guest', profileId: 'pid-guest' } })
+      host.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+      guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+      expect(host.lastOf(ServerMsgType.GameStart).payload.round).toBe(1)
+
+      // The guest concedes three rounds: the host takes the series 3-0 → endSeries rates it.
+      for (let round = 1; round <= 3; round++) {
+        guest.emitMessage({ type: ClientMsgType.Surrender, payload: { cause: 'topout' } })
+        expect(host.lastOf(ServerMsgType.RoundOver).payload).toMatchObject({ round, winnerId: hostId })
+        if (round < 3) {
+          jest.advanceTimersByTime(MP_CONFIG.bo4BreakMs + 50)
+          expect(host.lastOf(ServerMsgType.GameStart).payload.round).toBe(round + 1)
+        }
+      }
+      const matchOver = host.lastOf(ServerMsgType.MatchOver)
+      expect(matchOver.payload.reason).toBe('points')
+      expect(matchOver.payload.winnerId).toBe(hostId)
+
+      // The series is rated exactly once (at the verdict) — not per round.
+      const winner = matchOver.payload.results.find((r: any) => r.placement === 1)
+      expect(winner.rating).toBeTruthy()
+      expect(profiles.getProfile('pid-host')?.gamesPlayed).toBe(1)
+      expect(profiles.getProfile('pid-guest')?.gamesPlayed).toBe(1)
+      // bo4 K=24, 2-player field at equal MMR: S=1/0, Expected 0.5 → ±12.
+      expect(winner.rating.mmrDelta).toBeCloseTo(12, 5)
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
   })
 })

@@ -218,6 +218,52 @@ describe('lobby list (block E)', () => {
   })
 })
 
+describe('own profile (block E5)', () => {
+  const RealFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = RealFetch
+    jest.restoreAllMocks()
+  })
+
+  test('fetchProfile fills myProfile from GET /api/mp/profile', async () => {
+    const store = setupStore()
+    const profile = {
+      profileId: 'pid-1', name: 'Alice', mmr: 1024, rd: 340, sigma: 0.06, peakMmr: 1024,
+      exp: 100, level: 1, tier: 'silver_1', gamesPlayed: 1, wins: 1, totalLinesCleared: 5,
+      lastMatchAt: '2026-01-01T00:00:00.000Z',
+    }
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ profile }) }))
+    await store.fetchProfile()
+    expect(store.myProfile).toEqual(profile)
+    const url = (globalThis.fetch as jest.Mock).mock.calls[0][0] as string
+    expect(url).toMatch(/^\/api\/mp\/profile\?profileId=/)
+  })
+
+  test('an unrated profile (null on the wire) leaves myProfile null', async () => {
+    const store = setupStore()
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ profile: null }) }))
+    await store.fetchProfile()
+    expect(store.myProfile).toBeNull()
+  })
+
+  test('a failed fetch warns and keeps the previous profile on screen', async () => {
+    const store = setupStore()
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ profile: { profileId: 'pid-1', mmr: 1100 } }) }))
+    await store.fetchProfile()
+    expect(store.myProfile?.mmr).toBe(1100)
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => { throw new Error('offline') })
+    await store.fetchProfile()
+    expect(store.myProfile?.mmr).toBe(1100) // the last known profile stays
+    expect(warn).toHaveBeenCalled()
+  })
+})
+
 describe('reconnect behaviour', () => {
   test('the rejoin ticket is per tab; a legacy shared one is migrated once', () => {
     // Two tabs of the same profile used to share one localStorage ticket: every reconnect rotated

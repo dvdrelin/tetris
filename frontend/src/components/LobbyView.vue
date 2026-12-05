@@ -3,9 +3,10 @@
 // GET /api/mp/rooms), join by code (with an optional password for locked rooms) and the
 // create-room modal (name, targeting, optional 4-digit password). Navigation into a room is
 // App-level: it watches the store's `room` and switches to RoomView once the join lands.
-import { defineComponent, ref, onMounted, onUnmounted } from 'vue'
+import { defineComponent, ref, computed, onMounted, onUnmounted } from 'vue'
 import { useMultiplayerStore } from '../stores/multiplayerStore'
 import { useGameStore } from '../stores/gameStore'
+import { tierForMmr, START_MMR } from '@neon-tetris/shared'
 import type { LeagueType, TargetingMode } from '@neon-tetris/shared'
 
 const LEAGUE_TABS: { id: LeagueType; label: string }[] = [
@@ -52,8 +53,17 @@ export default defineComponent({
     onMounted(() => {
       mp.ensureConnected()
       mp.startLobbyPolling(activeLeague.value)
+      // Block E5: own tier/level badge — refreshed every time the lobby is shown.
+      void mp.fetchProfile()
     })
     onUnmounted(() => mp.stopLobbyPolling())
+
+    // Block E5: the display tier follows the MMR (tierForMmr), never the stored snapshot, so the
+    // badge can't contradict the rating. Before the first fetch (or unrated) the starting values show.
+    const profileMmr = computed(() => mp.myProfile?.mmr ?? START_MMR)
+    const profileTier = computed(() => tierForMmr(profileMmr.value))
+    const profileLevel = computed(() => mp.myProfile?.level ?? 1)
+    const profileGames = computed(() => mp.myProfile?.gamesPlayed ?? 0)
 
     function selectLeague(league: LeagueType): void {
       activeLeague.value = league
@@ -126,6 +136,7 @@ export default defineComponent({
       mp, activeLeague, leagueTabs: LEAGUE_TABS, targetingLabels: TARGETING_LABELS, phaseLabels: PHASE_LABELS,
       codeDraft, codePassword, passwordPromptFor, cardPasswords, spectatePasswordFor,
       showCreate, createName, createTargeting, createPassword, createError,
+      profileMmr, profileTier, profileLevel, profileGames,
       selectLeague, joinByCode, joinCard, joinCardWithPassword, spectateCard, spectateCardWithPassword, openCreate, submitCreate, goMenu,
     }
   },
@@ -136,6 +147,15 @@ export default defineComponent({
   <div class="lobby-view">
     <button class="back-btn" data-testid="lobby-back" @click="goMenu">← Меню</button>
     <h2 class="mp-title">МУЛЬТИПЛЕЕР</h2>
+
+    <!-- Block E5: own rating badge (tier / level / MMR). The tier follows the MMR, so it is always
+         consistent with the rating; before the first fetch the starting values show. -->
+    <div class="lobby-profile" data-testid="lobby-profile">
+      <span class="profile-tier" data-testid="lobby-profile-tier">{{ profileTier.icon }} {{ profileTier.name }}</span>
+      <span class="profile-level" data-testid="lobby-profile-level">Ур. {{ profileLevel }}</span>
+      <span class="profile-mmr" data-testid="lobby-profile-mmr">MMR {{ profileMmr }}</span>
+      <span v-if="profileGames" class="profile-games" data-testid="lobby-profile-games">Игр: {{ profileGames }}</span>
+    </div>
 
     <div v-if="mp.lostRoomCode" class="mp-error mp-error-lost" data-testid="mp-lost-room">
       Мы потеряли место в комнате {{ mp.lostRoomCode }}: матч был закрыт, комната обновилась или
@@ -341,6 +361,19 @@ export default defineComponent({
   color: #00f5ff;
   text-shadow: 0 0 12px rgba(0, 245, 255, 0.6);
 }
+.lobby-profile {
+  display: flex;
+  gap: 14px;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 14px;
+  color: #cdd6e0;
+}
+.lobby-profile .profile-tier { color: #ffd479; font-weight: 600; }
+.lobby-profile .profile-level { color: #8fd6ff; }
+.lobby-profile .profile-mmr { color: #b9a6ff; font-variant-numeric: tabular-nums; }
+.lobby-profile .profile-games { color: #8aa; }
 .mp-hint { text-align: center; color: #8aa; }
 .league-tabs { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
 .league-tab {

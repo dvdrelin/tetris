@@ -10,13 +10,34 @@ import {
   MP_CLIENT_PING_MS, normalizeRoomCode,
   PieceType, PIECE_SHAPES, buildPiece, BoardManager, GameEngine,
   GarbageAppliedPayload, OpponentDroppedPayload, SurrenderPayload, ConnTestAckPayload,
-  RoomListItem, LeagueType, TargetingMode, loadProfileId, EliminationReason,
+  RoomListItem, LeagueType, TargetingMode, loadProfileId, EliminationReason, TierId,
   RoundOverPayload, BreakStartPayload, RoomSeriesState,
 } from '@neon-tetris/shared'
 import { GameMode, GameOverReason } from '@neon-tetris/shared/domain/types'
 import { AnyCommand, CommandType } from '@neon-tetris/shared/cqrs/commands'
 import { GAME_CONFIG } from '@neon-tetris/shared/config/game-config'
 import { GameStateDTO, CellStyle, CELL_COLORS } from './gameStore'
+
+/**
+ * Block E5: the player profile as the REST API serves it (GET /api/mp/profile). Mirrors the
+ * backend's PlayerProfileRecord; `tier` is the snapshot id, but the UI derives the display tier from
+ * `mmr` via tierForMmr so a stale snapshot can never contradict the rating.
+ */
+export interface MyProfileView {
+  profileId: string
+  name: string
+  mmr: number
+  rd: number
+  sigma: number
+  peakMmr: number
+  exp: number
+  level: number
+  tier: TierId
+  gamesPlayed: number
+  wins: number
+  totalLinesCleared: number
+  lastMatchAt: string | null
+}
 
 const BOARD_WIDTH = GAME_CONFIG.boardWidth
 const BOARD_HEIGHT = GAME_CONFIG.boardHeight
@@ -181,6 +202,9 @@ export const useMultiplayerStore = defineStore('multiplayer', () => {
   // Block E: the public lobby list (GET /api/mp/rooms, polled while the lobby screen is open).
   const roomList = ref<RoomListItem[]>([])
   const lobbyError = ref<string | null>(null)
+  // Block E5: this player's profile (tier/level/MMR), fetched for the lobby badge. Null before the
+  // first fetch or for a player who has never been rated (the UI then shows the starting values).
+  const myProfile = ref<MyProfileView | null>(null)
 
   // ====== non-reactive machinery ======
   let ws: WebSocket | null = null
@@ -652,6 +676,22 @@ let rejectedSteps = new Set<number>()
     }
   }
 
+  /**
+   * Block E5: fetch this player's profile (own tier/level/MMR) for the lobby badge. Best-effort: a
+   * failure leaves the previous value (or null) on screen, mirroring the room-list degradation.
+   */
+  async function fetchProfile(): Promise<void> {
+    try {
+      const profileId = loadProfileId()
+      const res = await fetch(`/api/mp/profile?profileId=${encodeURIComponent(profileId)}`)
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = (await res.json()) as { profile?: MyProfileView | null }
+      myProfile.value = data.profile ?? null
+    } catch (err) {
+      console.warn(`Could not load profile: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   function sendChat(text: string): void {
     const clean = text.trim()
     if (clean) send({ type: ClientMsgType.Chat, payload: { text: clean } })
@@ -1001,6 +1041,7 @@ let rejectedSteps = new Set<number>()
     myEliminatedReason,
     seriesState, roundOverInfo, breakInfo,
     roomList, lobbyError, loadRooms, startLobbyPolling, stopLobbyPolling,
+    myProfile, fetchProfile,
     me, inMatch, serverNow,
     spectatorMode,
     ensureConnected, createRoom, joinRoom, spectateRoom, setReady, forceStart, sendChat, sendFastPhrase, lastPhrase, surrender, leaveRoom, disconnect,
