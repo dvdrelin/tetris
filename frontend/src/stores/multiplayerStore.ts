@@ -10,7 +10,7 @@ import {
   MP_CLIENT_PING_MS, normalizeRoomCode,
   PieceType, PIECE_SHAPES, buildPiece, BoardManager, GameEngine,
   GarbageAppliedPayload, OpponentDroppedPayload, SurrenderPayload, ConnTestAckPayload,
-  RoomListItem, LeagueType, TargetingMode, loadProfileId,
+  RoomListItem, LeagueType, TargetingMode, loadProfileId, EliminationReason,
 } from '@neon-tetris/shared'
 import { GameMode, GameOverReason } from '@neon-tetris/shared/domain/types'
 import { AnyCommand, CommandType } from '@neon-tetris/shared/cqrs/commands'
@@ -148,6 +148,12 @@ export const useMultiplayerStore = defineStore('multiplayer', () => {
    * saying so out loud is what turns a three-second mystery forfeit into a reportable bug.
    */
   const lockRejected = ref<{ step: number; field: string; value: string; hint?: string } | null>(null)
+  /**
+   * Block E (shortlist/bo4): why *this* seat was eliminated from the running match, null while it
+   * is still in. The versus screen turns this into an «выбыл» banner — the match keeps going for
+   * the others, so the engine stops but the screen stays until the final verdict arrives.
+   */
+  const myEliminatedReason = ref<EliminationReason | null>(null)
   /** Code of a room we were dropped from (stale/rotated ticket) — the join form names it. */
   const lostRoomCode = ref<string | null>(null)
   /** Result of the last room-side link test («Тест связи»), null until one has run. */
@@ -344,6 +350,19 @@ let rejectedSteps = new Set<number>()
         dropNotice.value = msg.payload
         lastEvent.value = `${msg.payload.name} потерял связь`
         break
+      case ServerMsgType.PlayerEliminated: {
+        // Block E (shortlist/bo4): a seat is out of the running match. For us that means our board
+        // is dead — stop the engine (a surrendered or anticheat-eliminated seat is still ticking) —
+        // but keep the screen: the survivors play on and the final verdict is still coming.
+        const p = msg.payload
+        if (p.playerId === myId.value) {
+          myEliminatedReason.value = p.reason
+          stopEngine()
+        } else {
+          lastEvent.value = `${p.name} выбыл`
+        }
+        break
+      }
       case ServerMsgType.ResyncRequest: {
         // The server's replay is missing some of our own reports (a lock lost in transit). Hand
         // them back oldest-first from the ring; the sequence then continues normally. This is the
@@ -514,6 +533,11 @@ let rejectedSteps = new Set<number>()
     send({ type: ClientMsgType.SetReady, payload: { ready } })
   }
 
+  /** Block E (GDD §3.3): the host starts anyway once the ready-check window has lapsed. */
+  function forceStart(): void {
+    send({ type: ClientMsgType.ForceStart })
+  }
+
   // ====== lobby list (block E): REST polling — browsing needs no room connection ======
 
   async function loadRooms(league?: LeagueType): Promise<void> {
@@ -595,6 +619,7 @@ let rejectedSteps = new Set<number>()
     reportedLocks = [] // the ring is per match: step numbers restart at 1
     rejectedSteps = new Set()
     lockRejected.value = null
+    myEliminatedReason.value = null
     resetMatchLocal()
     match.value = p
     writeJson(MATCH_KEY, {
@@ -748,6 +773,7 @@ let rejectedSteps = new Set<number>()
     pendingHoldExtra = false
     lastPhrase.value = null
     dropNotice.value = null
+    myEliminatedReason.value = null
     mpGameState.value = emptyGameState()
   }
 
@@ -824,9 +850,10 @@ let rejectedSteps = new Set<number>()
   return {
     connected, room, myId, lastError, lastEvent, match, matchOverInfo, mpGameState, shadows,
     dropNotice, myOverCause, invalidMoveSeen, resyncCount, lockRejected, lostRoomCode, connTest, connTestRunning, startConnTest,
+    myEliminatedReason,
     roomList, lobbyError, loadRooms, startLobbyPolling, stopLobbyPolling,
     me, inMatch, serverNow,
-    ensureConnected, createRoom, joinRoom, setReady, sendChat, sendFastPhrase, lastPhrase, surrender, leaveRoom, disconnect,
+    ensureConnected, createRoom, joinRoom, setReady, forceStart, sendChat, sendFastPhrase, lastPhrase, surrender, leaveRoom, disconnect,
     mpHandleCommand, mpTick, clearNotice, cellColor,
     // test seam: feeds one raw server frame through the real message handler
     __handleServerMessage: handleServerMessage,

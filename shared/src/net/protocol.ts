@@ -32,6 +32,8 @@ export enum ClientMsgType {
   PieceLock = 'piece_lock', // handled (validated) from block D; the server accepts it once playing
   Ping = 'ping',            // app-level keepalive + clock offset (browser WS has no protocol ping)
   ConnTest = 'conn_test',   // room-side link probe: the server acks each frame, client counts losses
+  /** Block E: host starts anyway after the ready-check timeout (GDD §3.3). */
+  ForceStart = 'force_start',
 }
 
 /**
@@ -213,7 +215,8 @@ export type ClientMessage =
   | { type: ClientMsgType.Surrender; payload?: SurrenderPayload }
   | { type: ClientMsgType.PieceLock; payload: PieceLockPayload }
   | { type: ClientMsgType.Ping; payload?: PingPayload }
-  | { type: ClientMsgType.ConnTest; payload: ConnTestPayload };
+  | { type: ClientMsgType.ConnTest; payload: ConnTestPayload }
+  | { type: ClientMsgType.ForceStart; payload?: Record<string, never> };
 
 // ===== Server → Client =====
 
@@ -229,6 +232,8 @@ export enum ServerMsgType {
   GarbageApplied = 'garbage_applied', // rows a player just absorbed — keeps the shadow boards honest
   GarbageArrive = 'garbage_arrive', // server-scheduled attack rows against this player
   OpponentDropped = 'opponent_dropped', // a seat lost its socket mid-match; the seat is held for a rejoin
+  /** Block E (shortlist/bo4): a player is out of the running match; the rest keep playing. */
+  PlayerEliminated = 'player_eliminated',
   ResyncRequest = 'resync_request', // your step counter is ahead: retransmit the missing piece_locks
   MatchOver = 'match_over',
   Pong = 'pong',
@@ -248,6 +253,8 @@ export interface RoomPlayerRef {
   playerIndex: number;
   /** Block E: the seat's persistent anonymous profile id (absent for legacy clients). */
   profileId?: string;
+  /** Block E (shortlist/bo4): the seat is out of the running match. */
+  eliminated?: boolean;
 }
 
 export interface RoomSnapshot {
@@ -265,6 +272,11 @@ export interface RoomSnapshot {
   targeting: TargetingMode;
   /** Block E: true when the room was created with a password (the password itself never travels). */
   locked: boolean;
+  /**
+   * Block E (GDD §3.3): the room has been full for the ready-check timeout and nobody is ready —
+   * the host may now start anyway (`force_start`).
+   */
+  canForceStart: boolean;
 }
 
 /** One row of the public lobby list (GET /api/mp/rooms). No passwords, no player ids. */
@@ -334,11 +346,27 @@ export interface GameStartPayload {
   /** Wall-clock ms when the round must start; clients align their tick clocks to it. */
   startTime: number;
   playerIndex: number; // recipient-specific
-  /** Block E: the league this match runs under (block E stages: only `heads_up` starts for now). */
+  /** Block E: the league this match runs under. */
   league: LeagueType;
+  /**
+   * Block E: the match clock in seconds for this league (heads-up 180, shortlist 300, bo4 round 90).
+   * The client shows a countdown and the server is the one that ends the match on it.
+   */
+  timeLimitSec: number;
 }
 
-export type MatchOverReason = 'surrender' | 'forfeit' | 'survival' | 'points' | 'topout';
+export type MatchOverReason = 'surrender' | 'forfeit' | 'survival' | 'points' | 'topout' | 'last_standing';
+
+/** Why a seat left a multi-player (shortlist/bo4) match while the rest kept playing. */
+export type EliminationReason = 'topout' | 'surrender' | 'reload' | 'left' | 'disconnect' | 'invalid_move';
+
+export interface PlayerEliminatedPayload {
+  playerId: string;
+  name: string;
+  reason: EliminationReason;
+  /** Survivors still in the match (shortlist/bo4); empty once the match is decided. */
+  survivors: string[];
+}
 
 /**
  * What actually happened behind the rule verdict. `reason` says how the rules scored it (who
@@ -473,6 +501,7 @@ export type ServerMessage =
   | { type: ServerMsgType.GarbageArrive; payload: GarbageArrivePayload }
   | { type: ServerMsgType.GarbageApplied; payload: GarbageAppliedPayload }
   | { type: ServerMsgType.OpponentDropped; payload: OpponentDroppedPayload }
+  | { type: ServerMsgType.PlayerEliminated; payload: PlayerEliminatedPayload }
   | { type: ServerMsgType.ResyncRequest; payload: ResyncRequestPayload }
   | { type: ServerMsgType.MatchOver; payload: MatchOverPayload }
   | { type: ServerMsgType.Pong; payload: PongPayload }

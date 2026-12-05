@@ -21,7 +21,7 @@ import {
   PieceLockPayload, PieceType, ConnTestPayload, ConnTestAckPayload, ConnTransportStats, MpErrorPayload,
   ClientInfoPayload, PieceTrace, ClientDiagPayload, PIECE_SHAPES, GAME_CONFIG,
   normalizeRoomCode, normalizePlayerName,
-  LeagueType, TargetingMode, RoomListItem,
+  LeagueType, TargetingMode, RoomListItem, EliminationReason,
 } from '@neon-tetris/shared'
 import { RateLimiter } from '../middleware/rate-limit'
 import { MP_CONFIG } from '../config/mpConfig'
@@ -85,6 +85,12 @@ interface Room {
   targeting: TargetingMode
   /** Block E: 4-digit password or null. Never leaves the server (only `locked` is exposed). */
   password: string | null
+  /** Block E (shortlist/bo4): seats that are out of the running match (cleared on (re)start). */
+  eliminated: Set<string>
+  /** Block E (GDD §3.3): the room is full and the ready-check window has lapsed — host may force. */
+  forceStartArmed: boolean
+  /** Block E: timer that arms `forceStartArmed`; cleared whenever the room stops being "full+stuck". */
+  readyCheckTimer: ReturnType<typeof setTimeout> | null
 }
 
 export interface RoomServerOptions {
@@ -94,6 +100,11 @@ export interface RoomServerOptions {
   seed?: () => number
   /** Where the match-by-match JSONL diagnostics go. Default: a disabled store (tests stay silent). */
   matchLog?: MatchLogStore
+  /**
+   * Block E (GDD §3.3): how long a *full* lobby room may sit with an un-ready player before the
+   * host's «Старт в любом случае» unlocks. 0 disables the force-start path. Default: MP_CONFIG.
+   */
+  readyCheckTimeoutMs?: number
 }
 
 export class RoomServer {
@@ -122,12 +133,15 @@ export class RoomServer {
   private readonly now: () => number
   private readonly graceMs: number
   private readonly seedFn: () => number
+  /** Block E: force-start window for a full, stuck lobby (GDD §3.3). 0 disables it. */
+  private readonly readyCheckTimeoutMs: number
   /** Per-match JSONL diagnostics (see services/matchLog.ts). */
   private readonly matchLog: MatchLogStore
 
   constructor(options: RoomServerOptions = {}) {
     this.now = options.now ?? (() => Date.now())
     this.graceMs = options.graceMs ?? MP_CONFIG.rejoinGraceMs
+    this.readyCheckTimeoutMs = options.readyCheckTimeoutMs ?? MP_CONFIG.readyCheckTimeoutMs
     this.seedFn = options.seed ?? (() => randomInt(0, 2 ** 32)) // uint32 per GDD §2.2
     this.matchLog = options.matchLog ?? new MatchLogStore({ enabled: false })
     this.msgLimiter = new RateLimiter({
@@ -230,6 +244,7 @@ export class RoomServer {
       case ClientMsgType.PieceLock: this.pieceLock(ws, msg.payload); break
       case ClientMsgType.Ping: this.pong(ws, msg.payload?.clientTs); break
       case ClientMsgType.ConnTest: this.connTest(ws, msg.payload); break
+      case ClientMsgType.ForceStart: this.forceStart(ws); break
       default:
         this.violate(ws, { code: MpErrorCode.BadMessage, message: 'Unknown message type' })
     }
@@ -279,6 +294,9 @@ export class RoomServer {
       league,
       targeting,
       password: payload?.password ? String(payload.password) : null,
+      eliminated: new Set(),
+      forceStartArmed: false,
+      readyCheckTimer: null,
     }
     const slot = this.addPlayer(room, ws, name, true, this.clientStamp(payload?.client), sanitizeProfileId(payload?.profileId))
     this.rooms.set(code, room)
@@ -328,6 +346,9 @@ export class RoomServer {
     })
     this.broadcast(room, ws, { type: ServerMsgType.PlayerJoined, payload: { player: this.ref(slot) } })
     this.broadcastSnapshot(room)
+    // Block E (GDD §3.3): a full room whose someone-hasn't-readied state outlives the window
+    // unlocks the host's «Старт в любом случае».
+    this.updateReadyCheck(room)
   }
 
   private rejoinRoom(ws: ClientSocket, payload: { code?: string; token?: string; client?: ClientInfoPayload } | undefined): void {
@@ -404,6 +425,34 @@ export class RoomServer {
     slot.ready = ready
     this.broadcastSnapshot(room)
     this.maybeStart(room)
+    // Block E: readying up can defuse the force-start window (everyone ready → nothing to force).
+    this.updateReadyCheck(room)
+  }
+
+  /**
+   * Block E (GDD §3.3): the host starts anyway once the room has been full for the ready-check
+   * window with somebody still un-ready. Readiness is waived; connectivity is not — a seat with a
+   * dead socket cannot play, and the grace/rejoin flow owns that case instead.
+   */
+  private forceStart(ws: ClientSocket): void {
+    const ctx = this.requirePlayer(ws)
+    if (!ctx) return
+    const { room, slot } = ctx
+    if (room.phase !== 'lobby') {
+      this.sendError(ws, MpErrorCode.BadPhase, 'Force start is only possible in the lobby')
+      return
+    }
+    if (!slot.host) {
+      this.sendError(ws, MpErrorCode.BadRequest, 'Только хост может запустить матч принудительно')
+      return
+    }
+    if (!room.forceStartArmed) {
+      this.sendError(ws, MpErrorCode.BadPhase, 'Принудительный старт откроется, когда комната заполнится и кто-то не нажмёт «Готов»')
+      return
+    }
+    if (!this.maybeStart(room, true)) {
+      this.sendError(ws, MpErrorCode.BadPhase, 'Не всех игроков удалось запустить — дождитесь переподключения')
+    }
   }
 
   private leaveRoom(ws: ClientSocket): void {
@@ -420,6 +469,12 @@ export class RoomServer {
       // Walking out mid-match is a forfeit (same verdict as surrender, different reason).
       slot.connected = false
       slot.ws = null
+      if (room.league !== 'heads_up') {
+        // Block E (GDD §3.2): in an FFA the walk-out eliminates the seat — the match continues
+        // without it, and the seat stays in the roster for the final standings.
+        this.eliminateSeat(room, slot, 'left')
+        return
+      }
       this.matchOver(room, 'forfeit', this.firstOtherPlayer(room, slot), 'left_room')
       this.finalizeDisconnect(room, slot, 'left')
     } else {
@@ -449,6 +504,15 @@ export class RoomServer {
       reason,
       detail,
     })
+    if (room.league !== 'heads_up') {
+      // Block E (GDD §3.2): in an FFA a surrender — or a stack that reached the top, or a board
+      // lost to a reload — takes the seat out of the running match. The others keep playing; the
+      // verdict comes from `eliminateSeat` (last seat standing), not from a 1v1 forfeit.
+      const elimination: EliminationReason =
+        cause === 'topout' ? 'topout' : cause === 'reload' ? 'reload' : 'surrender'
+      this.eliminateSeat(room, slot, elimination)
+      return
+    }
     this.matchOver(room, reason, this.firstOtherPlayer(room, slot), detail)
   }
 
@@ -514,6 +578,13 @@ export class RoomServer {
     const { room, slot } = ctx
     if (room.phase !== 'playing') {
       this.sendError(ws, MpErrorCode.BadPhase, 'No match is running')
+      return
+    }
+    // Block E: reports from a seat that is already out are dropped silently — its engine is dead,
+    // any frame arriving now is stale (a dropped socket, a racing tab).
+    const existing = this.matchStates.get(room.code)
+    if (existing?.isEliminated(slot.id)) {
+      this.matchLog.event(room.code, 'lock_from_eliminated', slot.id, { step: payload?.globalStep ?? null })
       return
     }
     const { lock, problem } = sanitizeLock(payload)
@@ -593,6 +664,14 @@ export class RoomServer {
         // The verdict travels before the socket dies: a player thrown out of a live match must
         // learn *why* it ended (match_over is what stops their engine and shows the result),
         // not sit in front of a frozen board.
+        if (room.league !== 'heads_up') {
+          // Block E (GDD §3.2 + anticheat): in an FFA a rejected report takes the seat out —
+          // the survivors keep playing. The socket still dies: a seat whose replay desynced is done.
+          this.eliminateSeat(room, slot, 'invalid_move')
+          this.onSocketClosed(ws)
+          try { ws.terminate() } catch { /* already gone */ }
+          return
+        }
         this.matchOver(room, 'forfeit', this.firstOtherPlayer(room, slot), 'invalid_move')
         this.onSocketClosed(ws)
         this.finalizeDisconnect(room, slot, 'disconnect_timeout')
@@ -725,18 +804,26 @@ export class RoomServer {
 
   // ====== state machine ======
 
-  private maybeStart(room: Room): void {
-    if (room.phase !== 'lobby') return
-    // Block E staging: shortlist/bo4 rooms exist and are listed, but their match rules arrive with
-    // the E2/E3 stages — until then only heads-up rooms actually start.
-    if (room.league !== 'heads_up') return
-    if (room.players.length < MP_CONFIG.minPlayersToStart) return
-    if (room.players.some((p) => !p.ready || !p.connected)) return
+  /**
+   * Start the match when the room is allowed to. Returns whether it started. `force` is the host's
+   * GDD §3.3 «Старт в любом случае»: readiness is waived once the ready-check window has lapsed,
+   * connectivity is not.
+   */
+  private maybeStart(room: Room, force = false): boolean {
+    if (room.phase !== 'lobby') return false
+    // Block E staging: bo4 rounds arrive with stage E3; shortlist (4-player FFA) starts from E2 on.
+    if (room.league === 'bo4') return false
+    if (room.players.length < MP_CONFIG.minPlayersToStart) return false
+    if (force ? room.players.some((p) => !p.connected) : room.players.some((p) => !p.ready || !p.connected)) return false
 
     const seed = this.seedFn() // uint32 per GDD §2.2
     const startTime = this.now() + MP_CONFIG.startDelayMs
     room.phase = 'playing'
-    this.matchStates.set(room.code, new MatchState(room.players.map((p) => p.id), seed, this.now))
+    room.eliminated.clear() // a rematch is a clean slate: nobody is out before the first line clears
+    this.clearReadyCheck(room) // the force-start window belongs to the lobby, not to the match
+    this.matchStates.set(room.code, new MatchState(
+      room.players.map((p) => p.id), seed, this.now, undefined, true, room.targeting,
+    ))
     this.clearResync(room) // a rematch gets a fresh resync budget
     // One log file per match: the seed and the roster are the header, everything else is events.
     // A rematch opens a new file, so a room's history stays readable.
@@ -751,49 +838,104 @@ export class RoomServer {
         ...(p.client?.app ? { client: p.client.app } : {}),
       })),
       // Правила этого матча записываются рядом с ним: после изменения env сравнивать два матча
-      // без этого — гадание.
+      // без этого — гадание. Лига и таргетинг нужны офлайн-реплею: от них зависит, как атаки
+      // выбирают жертву (GDD §1.3), и без них реплей проиграл бы чужую модель мусорки.
       config: {
         version: RUNTIME_VERSION,
         boot: BOOT_ID,
         board: { width: GAME_CONFIG.boardWidth, height: GAME_CONFIG.boardHeight },
+        league: room.league,
+        targeting: room.targeting,
         mp: { ...MP_CONFIG },
         balance: { ...MP_BALANCE } as Record<string, unknown>,
       },
     })
-    // heads_up survival limit: when time is up, the survivor wins; both alive → honest draw.
-    // unref(): the timer must not hold the event loop open (tests, graceful shutdown).
+    // Survival limit per league (GDD §3.1/§3.2): heads-up 180 s, shortlist 300 s. When time is up,
+    // the top of the *alive* seats wins; a dead heat ends in a draw. unref(): the timer must not
+    // hold the event loop open (tests, graceful shutdown).
+    const limitSec = room.league === 'shortlist' ? MP_CONFIG.shortlistTimeLimitSec : MP_CONFIG.timeLimitSec
     const limitTimer = setTimeout(() => {
       this.timeLimitTimers.delete(room.code)
       if (room.phase !== 'playing') return
       this.matchOver(room, 'survival', this.topScorer(room), 'time_limit')
-    }, MP_CONFIG.timeLimitSec * 1000)
+    }, limitSec * 1000)
     limitTimer.unref?.()
     this.timeLimitTimers.set(room.code, limitTimer)
     for (const p of room.players) {
       this.send(p.ws, {
         type: ServerMsgType.GameStart,
-        payload: { seed, startTime, playerIndex: p.playerIndex, league: 'heads_up' },
+        payload: { seed, startTime, playerIndex: p.playerIndex, league: room.league, timeLimitSec: limitSec },
       })
     }
     this.broadcastSnapshot(room)
+    return true
   }
 
-  /** Winner by the server-certified line count; exact ties (or zero lines) end in a draw. */
+  /**
+   * Block E (GDD §3.3): arm the force-start window once a lobby room is *full* and somebody still
+   * has not readied up. Any change to the roster or to readiness re-evaluates it; the window dies
+   * with the room becoming un-full or fully ready.
+   */
+  private updateReadyCheck(room: Room): void {
+    const full = room.players.length === room.maxPlayers
+    const stuck = room.players.some((p) => !p.ready)
+    const shouldArm = room.phase === 'lobby' && full && stuck && this.readyCheckTimeoutMs > 0
+    if (shouldArm && !room.readyCheckTimer) {
+      const timer = setTimeout(() => {
+        room.readyCheckTimer = null
+        if (room.phase !== 'lobby' || room.players.length !== room.maxPlayers) return
+        if (room.players.every((p) => p.ready)) return
+        room.forceStartArmed = true
+        this.broadcastSnapshot(room)
+      }, this.readyCheckTimeoutMs)
+      timer.unref?.()
+      room.readyCheckTimer = timer
+    } else if (!shouldArm) {
+      this.clearReadyCheck(room)
+    }
+  }
+
+  private clearReadyCheck(room: Room): void {
+    if (room.readyCheckTimer) {
+      clearTimeout(room.readyCheckTimer)
+      room.readyCheckTimer = null
+    }
+    room.forceStartArmed = false
+  }
+
+  /** Winner by the server-certified line count; exact ties (or zero lines) end in a draw.
+   *  Block E: eliminated seats are out of the running — they never win on time. */
   private topScorer(room: Room): PlayerSlot | null {
     const state = this.matchStates.get(room.code)
-    const values = room.players.map((p) => ({ p, lines: state?.certifiedLines(p.id) ?? p.reportedLines }))
+    const values = room.players
+      .filter((p) => !room.eliminated.has(p.id))
+      .map((p) => ({ p, lines: state?.certifiedLines(p.id) ?? p.reportedLines }))
+    if (!values.length) return null
     const best = Math.max(...values.map((v) => v.lines))
     if (best <= 0) return null
     const top = values.filter((v) => v.lines === best)
     return top.length === 1 ? top[0].p : null
   }
 
-  /** Periodic sweep: deliver every due garbage arrival to its (still connected) victim. */
+  /** Periodic sweep: fire due deferred attacks, then deliver every due arrival to its victim. */
   private sweepGarbage(): void {
     const now = this.now()
     for (const [code, state] of this.matchStates) {
       const room = this.rooms.get(code)
       if (!room || room.phase !== 'playing') continue
+      // Block E (GDD §1.3): `top`/`random` attacks choose their victim *now*, at fire time — the
+      // survival ranking may have moved since the lock. Resolved rows are logged as
+      // `garbage_scheduled` here (the victim only exists at this moment), exactly the shape the
+      // offline replay reads back.
+      const { resolved, cancelled: attackCancelled } = state.resolveDueAttacks(now)
+      for (const r of resolved) {
+        this.matchLog.event(room.code, 'garbage_scheduled', r.attackerId, {
+          victimId: r.victimId, applyAt: r.applyAt, rows: r.rows,
+        })
+      }
+      for (const c of attackCancelled) {
+        this.matchLog.event(room.code, 'garbage_cancelled', c.victimId, { by: c.by, count: c.count, rows: c.rows })
+      }
       for (const p of room.players) {
         if (!p.connected || !p.ws) continue
         const { delivered, cancelled } = state.takeDueArrivals(p.id, now)
@@ -826,9 +968,26 @@ export class RoomServer {
       this.timeLimitTimers.delete(room.code)
     }
     const alive = room.players
-    const ordered: PlayerSlot[] = winner
-      ? [winner, ...alive.filter((p) => p !== winner)]
-      : [...alive]
+    // Block E (shortlist/bo4): the last seat standing wins, and the eliminated seats are ranked
+    // below it — most certified lines first, the one who survived longest on a tie. Heads-up keeps
+    // the plain "winner first, the rest after" ordering.
+    let ordered: PlayerSlot[]
+    if (reason === 'last_standing') {
+      const elimOrder = new Map<string, number>()
+      let i = 0
+      for (const id of room.eliminated) elimOrder.set(id, i++)
+      const rest = alive
+        .filter((p) => room.eliminated.has(p.id))
+        .sort((a, b) => {
+          const la = state?.certifiedLines(a.id) ?? a.reportedLines
+          const lb = state?.certifiedLines(b.id) ?? b.reportedLines
+          if (lb !== la) return lb - la
+          return (elimOrder.get(b.id) ?? 0) - (elimOrder.get(a.id) ?? 0)
+        })
+      ordered = winner ? [winner, ...rest] : rest
+    } else {
+      ordered = winner ? [winner, ...alive.filter((p) => p !== winner)] : [...alive]
+    }
     const results: MatchResult[] = ordered.map((p, i) => ({
       playerId: p.id,
       name: p.name,
@@ -855,12 +1014,51 @@ export class RoomServer {
     this.broadcastSnapshot(room)
   }
 
+  /**
+   * Block E (shortlist/bo4, GDD §3.2): a seat leaves the *running* match without ending it. The
+   * replay cancels everything already flying towards the seat, the room marks it, and the
+   * survivors keep playing — until one seat remains, and then it is `last_standing`.
+   */
+  private eliminateSeat(room: Room, slot: PlayerSlot, reason: EliminationReason): void {
+    if (room.phase !== 'playing' || room.eliminated.has(slot.id)) return
+    const state = this.matchStates.get(room.code)
+    if (state) {
+      const { cancelledArrivals, cancelledAttacks } = state.eliminatePlayer(slot.id)
+      for (const c of cancelledArrivals) {
+        this.matchLog.event(room.code, 'garbage_cancelled', c.victimId, { by: c.by, count: c.count, rows: c.rows })
+      }
+      for (const c of cancelledAttacks) {
+        this.matchLog.event(room.code, 'garbage_cancelled', c.attackerId, { by: 'eliminated', count: c.rows.length, rows: c.rows })
+      }
+    }
+    room.eliminated.add(slot.id)
+    this.matchLog.event(room.code, 'player_eliminated', slot.id, {
+      seat: slot.playerIndex,
+      name: slot.name,
+      reason,
+      phase: room.phase,
+    })
+    const survivors = room.players.filter((p) => !room.eliminated.has(p.id)).map((p) => p.id)
+    this.broadcast(room, null, {
+      type: ServerMsgType.PlayerEliminated,
+      payload: { playerId: slot.id, name: slot.name, reason, survivors },
+    })
+    this.broadcastSnapshot(room)
+    // The match ends the moment one seat is left in it (nobody left → an honest draw).
+    if (survivors.length <= 1) {
+      const winnerSlot = survivors.length === 1 ? room.players.find((p) => p.id === survivors[0]) ?? null : null
+      this.matchOver(room, 'last_standing', winnerSlot)
+    }
+  }
+
   private reopenLobby(room: Room): void {
     room.phase = 'lobby'
+    room.eliminated.clear() // a rematch is a clean slate
     for (const p of room.players) {
       p.ready = false
       p.reportedLines = 0
     }
+    this.updateReadyCheck(room)
   }
 
   // ====== disconnect / grace ======
@@ -891,6 +1089,10 @@ export class RoomServer {
     slot.ws = null
     slot.connected = false
     this.broadcastSnapshot(room)
+
+    // Block E: a seat that is already out (eliminated) needs neither the "opponent dropped"
+    // announcement nor a grace timer — its match is over, the room keeps it for the standings.
+    if (room.eliminated.has(slot.id)) return
 
     if (room.phase === 'playing') {
       // Mid-match the versus screen has no roster to show this in, and silence is indistinguishable
@@ -926,6 +1128,12 @@ export class RoomServer {
       phase: room.phase,
     })
     if (room.phase === 'playing') {
+      if (room.league !== 'heads_up') {
+        // Block E (GDD §3.2): a dropped FFA seat is *eliminated* when its grace runs out — the
+        // match keeps going, and the seat stays in the roster (and the final standings) as out.
+        this.eliminateSeat(room, slot, 'disconnect')
+        return
+      }
       // GDD: a disconnected player freezes out of the match — the others play on. In a 1v1 the
       // remaining player wins by forfeit; with more seats the verdict stays honest this way too.
       const opponent = this.firstOtherPlayer(room, slot)
@@ -946,6 +1154,8 @@ export class RoomServer {
     if (slot.host && room.players.length > 0 && !room.players.some((p) => p.host)) {
       room.players[0].host = true
     }
+    // Block E: a smaller room is no longer "full", so the force-start window dies with the seat.
+    this.updateReadyCheck(room)
     this.broadcast(room, null, {
       type: ServerMsgType.PlayerLeft,
       payload: { playerId: slot.id, name: slot.name, reason },
@@ -1040,12 +1250,13 @@ export class RoomServer {
       code: room.code,
       phase: room.phase,
       maxPlayers: room.maxPlayers,
-      players: room.players.map((p) => this.ref(p)),
+      players: room.players.map((p) => ({ ...this.ref(p), eliminated: room.eliminated.has(p.id) })),
       chat: [...room.chat],
       name: room.name,
       league: room.league,
       targeting: room.targeting,
       locked: room.password !== null,
+      canForceStart: room.forceStartArmed,
     }
   }
 

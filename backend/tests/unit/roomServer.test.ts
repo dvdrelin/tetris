@@ -249,16 +249,145 @@ describe('block E: leagues, lobby list, passwords, profile ids', () => {
     expect(bo4[0]).toMatchObject({ league: 'bo4', targeting: 'random', locked: false })
   })
 
-  test('non-heads-up rooms stay in the lobby (their rules arrive with stages E2/E3)', () => {
+  test('shortlist rooms start (block E2); bo4 rooms still wait for their rules (E3)', () => {
     const server = newServer()
     const hostWs = connect(server)
-    hostWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'shortlist' } })
+    hostWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'shortlist', targeting: 'all' } })
     const code = hostWs.lastOf(ServerMsgType.RoomCreated).payload.room.code
     const guest = joinRoom(server, code, 'Guest')
     hostWs.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
     guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
-    expect(hostWs.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('lobby')
-    expect(hostWs.of(ServerMsgType.GameStart)).toHaveLength(0)
+    // E2: the 4-player FFA league runs — both seats get game_start with the league and its 300 s clock.
+    expect(hostWs.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('playing')
+    const start = hostWs.of(ServerMsgType.GameStart)
+    expect(start).toHaveLength(1)
+    expect(start[0].payload).toMatchObject({ league: 'shortlist', timeLimitSec: 300 })
+
+    // bo4 is the next stage: created and listed, but it does not start yet.
+    const boWs = connect(server)
+    boWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Bo', league: 'bo4' } })
+    const boCode = boWs.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const boGuest = joinRoom(server, boCode, 'BoGuest')
+    boWs.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    boGuest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    expect(boWs.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('lobby')
+    expect(boWs.of(ServerMsgType.GameStart)).toHaveLength(0)
+  })
+})
+
+// Block E2 — shortlist FFA: elimination keeps the match running until one seat is left, walking
+// out / dropping out removes a seat from the running (not the roster), and a full lobby that will
+// not ready up unlocks the host's «Старт в любом случае» (GDD §3.2, §3.3).
+describe('block E2: shortlist elimination and force start', () => {
+  /** A shortlist room with `n` ready players — the match is already running. */
+  function startShortlist(n: number): { server: RoomServer; code: string; sockets: FakeSocket[]; ids: string[] } {
+    const server = newServer()
+    const host = connect(server)
+    host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'shortlist' } })
+    const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const sockets = [host]
+    const ids = [host.lastOf(ServerMsgType.RoomCreated).payload.playerId]
+    for (let i = 1; i < n; i++) {
+      const ws = connect(server)
+      ws.emitMessage({ type: ClientMsgType.JoinRoom, payload: { code, name: `P${i}` } })
+      sockets.push(ws)
+      ids.push(ws.lastOf(ServerMsgType.RoomCreated).payload.playerId)
+    }
+    for (const ws of sockets) ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    return { server, code, sockets, ids }
+  }
+
+  const eliminations = (ws: FakeSocket): any[] =>
+    ws.of(ServerMsgType.PlayerEliminated).map((m: any) => m.payload)
+
+  test('surrendered seats are eliminated one by one; the last seat standing wins', () => {
+    const { code, sockets, ids } = startShortlist(4)
+    expect(sockets[0].lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('playing')
+    expect(sockets[0].of(ServerMsgType.GameStart)).toHaveLength(1)
+
+    // P1 tops out: out of the running, the other three keep playing.
+    sockets[1].emitMessage({ type: ClientMsgType.Surrender, payload: { cause: 'topout' } })
+    let elim = eliminations(sockets[0])
+    expect(elim).toHaveLength(1)
+    expect(elim[0]).toMatchObject({ playerId: ids[1], name: 'P1', reason: 'topout' })
+    expect(elim[0].survivors).toHaveLength(3)
+    expect(elim[0].survivors).not.toContain(ids[1])
+    let snap = sockets[0].lastOf(ServerMsgType.RoomSnapshot).payload.room
+    expect(snap.phase).toBe('playing')
+    expect(snap.players.find((p: any) => p.name === 'P1').eliminated).toBe(true)
+
+    // P2 follows; two seats remain (host + P3), the match still runs.
+    sockets[2].emitMessage({ type: ClientMsgType.Surrender, payload: { cause: 'surrender' } })
+    expect(eliminations(sockets[0])).toHaveLength(2)
+    expect(sockets[0].lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('playing')
+
+    // P3's elimination leaves one seat standing → the match closes, the host wins.
+    sockets[3].emitMessage({ type: ClientMsgType.Surrender, payload: { cause: 'surrender' } })
+    expect(eliminations(sockets[0])).toHaveLength(3)
+    const over = sockets[0].lastOf(ServerMsgType.MatchOver)
+    expect(over.payload.reason).toBe('last_standing')
+    expect(over.payload.winnerId).toBe(ids[0])
+    expect(over.payload.results[0]).toMatchObject({ playerId: ids[0], name: 'Host', placement: 1 })
+    // Every seat — including the eliminated ones — receives the verdict.
+    for (const ws of sockets) expect(ws.of(ServerMsgType.MatchOver)).toHaveLength(1)
+  })
+
+  test('walking out of an FFA eliminates the seat without ending the match', () => {
+    const { sockets, ids } = startShortlist(3)
+    sockets[1].emitMessage({ type: ClientMsgType.LeaveRoom })
+    const elim = eliminations(sockets[0])
+    expect(elim).toHaveLength(1)
+    expect(elim[0]).toMatchObject({ playerId: ids[1], reason: 'left' })
+    expect(sockets[0].lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('playing')
+    // Two seats left (host + P2): the match continues, no verdict yet.
+    expect(sockets[0].of(ServerMsgType.MatchOver)).toHaveLength(0)
+  })
+
+  test('a rematch reopens the lobby with everyone alive again', () => {
+    const { sockets } = startShortlist(2)
+    // A 2-player FFA: the topout ends it at once, the host wins.
+    sockets[1].emitMessage({ type: ClientMsgType.Surrender, payload: { cause: 'topout' } })
+    expect(sockets[0].lastOf(ServerMsgType.MatchOver).payload.reason).toBe('last_standing')
+    // The (still seated) loser presses «Готов» → the lobby reopens, eliminations cleared.
+    sockets[1].emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    const snap = sockets[1].lastOf(ServerMsgType.RoomSnapshot).payload.room
+    expect(snap.phase).toBe('lobby')
+    expect(snap.players.every((p: any) => p.eliminated === false)).toBe(true)
+  })
+
+  test('a full room that will not ready up unlocks the host\'s force start', async () => {
+    const server = new RoomServer({ now, graceMs: 5_000, readyCheckTimeoutMs: 30 })
+    const host = connect(server)
+    host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host' } })
+    const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const guest = connect(server)
+    guest.emitMessage({ type: ClientMsgType.JoinRoom, payload: { code, name: 'Guest' } })
+
+    // Full (2/2), nobody ready, window not lapsed: force start is refused.
+    expect(host.lastOf(ServerMsgType.RoomSnapshot).payload.room.canForceStart).toBe(false)
+    host.emitMessage({ type: ClientMsgType.ForceStart })
+    expect(host.of(ServerMsgType.GameStart)).toHaveLength(0)
+    expect(host.lastOf(ServerMsgType.Error).payload.code).toBe(MpErrorCode.BadPhase)
+
+    // Once the window lapses the host may start anyway — readiness waived, connectivity not.
+    await new Promise((r) => setTimeout(r, 60))
+    expect(host.lastOf(ServerMsgType.RoomSnapshot).payload.room.canForceStart).toBe(true)
+    host.emitMessage({ type: ClientMsgType.ForceStart })
+    expect(host.of(ServerMsgType.GameStart)).toHaveLength(1)
+    expect(guest.of(ServerMsgType.GameStart)).toHaveLength(1)
+  })
+
+  test('only the host may force start', async () => {
+    const server = new RoomServer({ now, graceMs: 5_000, readyCheckTimeoutMs: 30 })
+    const host = connect(server)
+    host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host' } })
+    const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const guest = connect(server)
+    guest.emitMessage({ type: ClientMsgType.JoinRoom, payload: { code, name: 'Guest' } })
+    await new Promise((r) => setTimeout(r, 60))
+    guest.emitMessage({ type: ClientMsgType.ForceStart })
+    expect(guest.of(ServerMsgType.GameStart)).toHaveLength(0)
+    expect(guest.lastOf(ServerMsgType.Error).payload.code).toBe(MpErrorCode.BadRequest)
   })
 })
 

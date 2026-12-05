@@ -58,6 +58,7 @@ function roomSnapshot(over: Partial<RoomSnapshot> = {}): RoomSnapshot {
     league: 'heads_up',
     targeting: 'top',
     locked: false,
+    canForceStart: false,
     ...over,
   }
 }
@@ -663,5 +664,80 @@ describe('garbage bookkeeping and match-end notices (5.1 fixes)', () => {
     expect(store.invalidMoveSeen).toBe(false)
     ws().feed({ type: ServerMsgType.Error, payload: { code: MpErrorCode.InvalidMove, message: 'nope' } })
     expect(store.invalidMoveSeen).toBe(true)
+  })
+})
+
+// Block E2: elimination notices and the host's force start (shortlist FFA, GDD §3.2/§3.3).
+describe('block E2: elimination and force start', () => {
+  test('forceStart sends the wire message', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: roomSnapshot(), token: 't', playerId: 'p1' } })
+    store.forceStart()
+    expect(ws().lastSent()).toEqual({ type: ClientMsgType.ForceStart })
+  })
+
+  test('my own elimination sets the reason and stops the local engine', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: roomSnapshot(), token: 't', playerId: 'p1' } })
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 7, startTime: Date.now() + 50, playerIndex: 0, league: 'shortlist', timeLimitSec: 300 },
+      })
+      jest.advanceTimersByTime(60)
+      expect(store.mpGameState.isRunning).toBe(true)
+
+      ws().feed({
+        type: ServerMsgType.PlayerEliminated,
+        payload: { playerId: 'p1', name: 'Host', reason: 'topout', survivors: ['p2'] },
+      })
+      expect(store.myEliminatedReason).toBe('topout')
+      // The engine is out of the match: ticking no longer produces locks (the board freezes).
+      const locksBefore = ws().sent.filter((m) => m.type === ClientMsgType.PieceLock).length
+      for (let i = 0; i < 60; i++) store.mpTick(250)
+      const locksAfter = ws().sent.filter((m) => m.type === ClientMsgType.PieceLock).length
+      expect(locksAfter).toBe(locksBefore)
+      // My own elimination is a banner, not a toast about «someone».
+      expect(store.lastEvent ?? '').not.toMatch(/выбыл/)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('an opponent elimination surfaces as a toast line', () => {
+    const store = setupStore()
+    ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: roomSnapshot(), token: 't', playerId: 'p1' } })
+    ws().feed({
+      type: ServerMsgType.PlayerEliminated,
+      payload: { playerId: 'p2', name: 'Вова', reason: 'left', survivors: ['p1'] },
+    })
+    expect(store.myEliminatedReason).toBeNull()
+    expect(store.lastEvent).toBe('Вова выбыл')
+  })
+
+  test('a new match clears the elimination flag', () => {
+    jest.useFakeTimers()
+    try {
+      const store = setupStore()
+      ws().feed({ type: ServerMsgType.RoomCreated, payload: { room: roomSnapshot(), token: 't', playerId: 'p1' } })
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 7, startTime: Date.now() + 50, playerIndex: 0, league: 'shortlist', timeLimitSec: 300 },
+      })
+      ws().feed({
+        type: ServerMsgType.PlayerEliminated,
+        payload: { playerId: 'p1', name: 'Host', reason: 'invalid_move', survivors: ['p2'] },
+      })
+      expect(store.myEliminatedReason).toBe('invalid_move')
+      ws().feed({
+        type: ServerMsgType.GameStart,
+        payload: { seed: 8, startTime: Date.now() + 50, playerIndex: 0, league: 'shortlist', timeLimitSec: 300 },
+      })
+      expect(store.myEliminatedReason).toBeNull()
+      expect(store.match?.seed).toBe(8)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 })

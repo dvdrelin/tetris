@@ -20,6 +20,9 @@ const OPP_CELL = 9
 const QUICK_PHRASES = ['Удачи!', 'GG', 'Красиво!', 'Ой!']
 const QUICK_RATE_LIMIT_MS = 3000
 
+/** One row of the block-E survival ranking (GDD §3.2). */
+export interface StandingRow { id: string; name: string; lines: number; eliminated: boolean; me: boolean }
+
 export default defineComponent({
   name: 'MultiplayerGameView',
   emits: ['room'],
@@ -36,7 +39,7 @@ export default defineComponent({
       const seen = new Set(players.map((p) => p.id))
       const extras = Object.keys(mp.shadows)
         .filter((id) => id !== mp.myId && !seen.has(id))
-        .map((id) => ({ id, name: id.slice(0, 8), connected: false }))
+        .map((id) => ({ id, name: id.slice(0, 8), connected: false, eliminated: false }))
       return [...players, ...extras]
         .filter((p) => p.id !== mp.myId)
         .map((p) => ({ player: p, shadow: mp.shadows[p.id] ?? null }))
@@ -104,6 +107,11 @@ export default defineComponent({
           return 'Соперник отключился — техническая победа'
         case 'survival':
           return 'Время матча вышло'
+        case 'last_standing':
+          // Block E (shortlist): the match ends when one seat is left in it.
+          return info.winnerId === mp.myId
+            ? 'Вы последний выживший — победа!'
+            : 'Матч окончен: вы выбыли, победил последний выживший'
         default:
           return ''
       }
@@ -111,6 +119,38 @@ export default defineComponent({
 
     // We lost the server while the match is still ours to play: say so instead of freezing.
     const connectionLost = computed(() => Boolean(mp.match) && !mp.matchOverInfo && !mp.connected)
+
+    // ----- block E: match clock, elimination and the always-visible survival ranking -----
+    /** True once this seat has been taken out of the running match (shortlist/bo4). */
+    const iAmEliminated = computed(() => mp.myEliminatedReason !== null)
+
+    /** Countdown to the league's time limit (heads-up 180 s, shortlist 300 s), mm:ss. */
+    const matchTimerText = computed<string | null>(() => {
+      const m = mp.match
+      if (!m || !m.timeLimitSec || mp.matchOverInfo) return null
+      const remain = Math.max(0, Math.ceil((m.startTime + m.timeLimitSec * 1000 - nowTick.value) / 1000))
+      return `${Math.floor(remain / 60)}:${String(remain % 60).padStart(2, '0')}`
+    })
+
+    /**
+     * The survival ranking (GDD §3.2): everyone still in, most certified lines on top, the
+     * eliminated seats sunk to the bottom. Own lines come from the live engine, the opponents'
+     * from their relayed shadow boards — the server's certified count only lands with the verdict.
+     */
+    const standings = computed<StandingRow[]>(() => {
+      const rows = (mp.room?.players ?? []).map((p) => ({
+        id: p.id,
+        name: p.name,
+        lines: p.id === mp.myId ? mp.mpGameState.linesCleared : (mp.shadows[p.id]?.linesCleared ?? 0),
+        eliminated: p.eliminated === true,
+        me: p.id === mp.myId,
+      }))
+      rows.sort((a, b) => {
+        if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1
+        return b.lines - a.lines
+      })
+      return rows
+    })
 
     // ----- input (no pause in a live match; the rules clock is shared) -----
     function fireAction(action: InputAction) {
@@ -231,6 +271,7 @@ export default defineComponent({
       mp, ownCanvas, countdown, opponents, surrenderClick, emit, GAME_CONFIG, OPP_CELL,
       QUICK_PHRASES, quick, quickReadyAt, phraseToast,
       overReasonText, dropCountdown, connectionLost,
+      iAmEliminated, matchTimerText, standings,
     }
   },
 })
@@ -240,10 +281,11 @@ export default defineComponent({
   <div class="mp-game" data-testid="mp-game">
     <div class="opponents">
       <div v-for="{ player, shadow } in opponents" :key="player.id" class="op-panel"
+           :class="{ 'op-out': player.eliminated }"
            :data-testid="'mp-op-' + player.id.slice(0, 8)">
         <div class="op-name">
-          Соперник · {{ player.name }}
-          <span v-if="!player.connected" class="op-off">нет связи</span>
+          {{ player.eliminated ? 'Выбыл' : 'Соперник' }} · {{ player.name }}
+          <span v-if="!player.connected && !player.eliminated" class="op-off">нет связи</span>
         </div>
         <div v-if="shadow" class="op-grid" :style="{ gridTemplateColumns: `repeat(${GAME_CONFIG.boardWidth}, ${OPP_CELL}px)` }">
           <template v-for="(row, y) in shadow.board" :key="y">
@@ -253,6 +295,7 @@ export default defineComponent({
         </div>
         <div v-else class="op-empty">стакан соперника появится здесь</div>
         <div class="op-meta" v-if="shadow">линии: {{ shadow.linesCleared }} · далее: {{ shadow.nextType ?? '—' }}</div>
+        <div v-if="player.eliminated" class="op-out-mark" data-testid="mp-op-eliminated">выбыл</div>
       </div>
     </div>
 
@@ -273,6 +316,9 @@ export default defineComponent({
         = {{ mp.lockRejected.value }})<span v-if="mp.lockRejected.hint">: {{ mp.lockRejected.hint }}</span>.
         Матч будет закрыт — это ошибка приложения, а не ваша.
       </div>
+      <div v-if="iAmEliminated && !mp.matchOverInfo" class="mp-banner mp-banner-warn" data-testid="mp-eliminated">
+        Вы выбыли из матча — остальные доигрывают, ждём его конца
+      </div>
       <div v-if="phraseToast" class="mp-phrase-toast" data-testid="mp-phrase-toast">
         <b>{{ phraseToast.name }}:</b> {{ phraseToast.text }}
       </div>
@@ -289,10 +335,21 @@ export default defineComponent({
 
     <div class="side">
       <div class="room-code-mini">{{ mp.room?.code }}</div>
+      <div v-if="matchTimerText" class="stat"><span>Время</span><b data-testid="mp-timer">{{ matchTimerText }}</b></div>
       <div class="stat"><span>Счёт</span><b>{{ mp.mpGameState.score }}</b></div>
       <div class="stat"><span>Линии</span><b>{{ mp.mpGameState.linesCleared }}</b></div>
       <div class="stat"><span>Уровень</span><b>{{ mp.mpGameState.level }}</b></div>
-      <button v-if="!mp.matchOverInfo" class="mp-btn mp-btn-surrender" data-testid="mp-surrender" @click="surrenderClick">
+      <div class="mp-standings" data-testid="mp-standings">
+        <div class="standings-title">Рейтинг выживания</div>
+        <div v-for="(row, i) in standings" :key="row.id" class="standing-row"
+             :class="{ 'standing-me': row.me, 'standing-out': row.eliminated }"
+             :data-testid="'mp-standing-' + row.id.slice(0, 8)">
+          <span class="standing-place">{{ i + 1 }}</span>
+          <span class="standing-name">{{ row.name }}{{ row.me ? ' · вы' : '' }}</span>
+          <span class="standing-lines">{{ row.lines }}</span>
+        </div>
+      </div>
+      <button v-if="!mp.matchOverInfo && !iAmEliminated" class="mp-btn mp-btn-surrender" data-testid="mp-surrender" @click="surrenderClick">
         Сдаться
       </button>
       <div class="mp-quick" data-testid="mp-quick">
@@ -324,6 +381,29 @@ export default defineComponent({
 .op-cell { border-radius: 1px; }
 .op-empty { font-size: 11px; color: #8aa; padding: 10px 2px; }
 .op-meta { font-size: 11px; color: #8aa; margin-top: 6px; }
+/* Block E: an eliminated seat's glass dims and carries an «выбыл» mark. */
+.op-out { opacity: 0.45; border-color: #667; box-shadow: none; }
+.op-out-mark {
+  margin-top: 6px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em;
+  color: #ff8888; text-transform: uppercase;
+}
+/* Block E: the always-visible survival ranking (GDD §3.2). */
+.mp-standings {
+  border: 1px solid rgba(0, 245, 255, 0.25);
+  border-radius: 8px;
+  padding: 8px;
+  width: 150px;
+}
+.standings-title { font-size: 11px; letter-spacing: 0.06em; color: #8aa; text-transform: uppercase; margin-bottom: 6px; }
+.standing-row {
+  display: flex; align-items: baseline; gap: 6px;
+  font-size: 12px; padding: 2px 0;
+}
+.standing-place { width: 14px; color: #8aa; }
+.standing-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.standing-lines { color: #00f5ff; font-variant-numeric: tabular-nums; }
+.standing-me .standing-name { color: #00f5ff; font-weight: 700; }
+.standing-out { opacity: 0.5; text-decoration: line-through; }
 .own-wrap { position: relative; }
 /* Which glass is whose: without these labels two boards side by side read as "my stack is
    mirrored from my opponent", especially when both players are idle and the shared bag makes

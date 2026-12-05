@@ -73,6 +73,7 @@ export default defineComponent({
           <span class="p-badges">
             <span v-if="p.id === mp.myId" class="badge badge-me">вы</span>
             <span class="badge" :class="p.ready ? 'badge-ready' : 'badge-idle'">{{ p.ready ? 'готов' : 'ждёт' }}</span>
+            <span v-if="p.eliminated" class="badge badge-out">выбыл</span>
             <span v-if="!p.connected" class="badge badge-off">нет связи</span>
           </span>
         </div>
@@ -94,6 +95,15 @@ export default defineComponent({
           @click="toggleReady"
         >
           {{ mp.me?.ready ? 'Отменить готовность' : 'Готов' }}
+        </button>
+        <button
+          v-if="mp.me?.host && mp.room.canForceStart && mp.room.phase === 'lobby'"
+          class="mp-btn mp-btn-big mp-btn-force"
+          data-testid="mp-force-start"
+          title="Комната полна, но кто-то не готов — запустить матч принудительно"
+          @click="mp.forceStart()"
+        >
+          Старт в любом случае
         </button>
         <button class="mp-btn mp-btn-ghost" data-testid="mp-leave" @click="mp.leaveRoom()">Покинуть</button>
         <button
@@ -250,6 +260,9 @@ export default defineComponent({
 .badge-idle { color: #8aa; border-color: #556; }
 .badge-off { color: #ff8888; border-color: #ff4444; }
 .badge-me { color: #ffe600; border-color: #ffe600; }
+.badge-out { color: #ff8888; border-color: #ff8888; text-decoration: line-through; }
+.mp-btn-force { border-color: #ffe600; color: #ffe600; }
+.mp-btn-force:hover:not(:disabled) { box-shadow: 0 0 14px rgba(255, 230, 0, 0.4); }
 .mp-results { border: 1px solid rgba(255, 230, 0, 0.4); border-radius: 8px; padding: 8px 12px; }
 .result-row { display: flex; gap: 12px; color: #cfe8ff; }
 .result-place { color: #ffe600; font-weight: 700; }
