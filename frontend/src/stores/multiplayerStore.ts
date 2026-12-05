@@ -10,6 +10,7 @@ import {
   MP_CLIENT_PING_MS, normalizeRoomCode,
   PieceType, PIECE_SHAPES, buildPiece, BoardManager, GameEngine,
   GarbageAppliedPayload, OpponentDroppedPayload, SurrenderPayload, ConnTestAckPayload,
+  RoomListItem, LeagueType, TargetingMode, loadProfileId,
 } from '@neon-tetris/shared'
 import { GameMode, GameOverReason } from '@neon-tetris/shared/domain/types'
 import { AnyCommand, CommandType } from '@neon-tetris/shared/cqrs/commands'
@@ -39,6 +40,14 @@ export interface ConnTestReport {
 
 interface StoredToken { code: string; token: string }
 interface StoredMatch { seed: number; startTime: number; playerIndex: number; code: string }
+
+/** Options of the create-room modal (block E): all optional, the server fills its defaults. */
+export interface CreateRoomOptions {
+  roomName?: string
+  league?: LeagueType
+  targeting?: TargetingMode
+  password?: string
+}
 
 export interface ShadowBoard {
   board: number[][]
@@ -146,6 +155,9 @@ export const useMultiplayerStore = defineStore('multiplayer', () => {
   const connTestRunning = ref(false)
   const mpGameState = ref<GameStateDTO>(emptyGameState())
   const shadows = ref<Record<string, ShadowBoard>>({})
+  // Block E: the public lobby list (GET /api/mp/rooms, polled while the lobby screen is open).
+  const roomList = ref<RoomListItem[]>([])
+  const lobbyError = ref<string | null>(null)
 
   // ====== non-reactive machinery ======
   let ws: WebSocket | null = null
@@ -160,6 +172,7 @@ export const useMultiplayerStore = defineStore('multiplayer', () => {
   let connLastAck: ConnTestAckPayload | null = null
   let startTimer: ReturnType<typeof setTimeout> | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let lobbyPollTimer: ReturnType<typeof setInterval> | null = null
   let reconnectDelay = 1000
   let intentionalClose = false
   let clockOffset = 0 // serverTs - Date.now(); one-way estimate, ±RTT/2 (block D refines)
@@ -467,18 +480,69 @@ let rejectedSteps = new Set<number>()
 
   // ====== room actions ======
 
-  function createRoom(name: string): void {
-    send({ type: ClientMsgType.CreateRoom, payload: { name, client: clientInfo() } })
+  function createRoom(name: string, opts: CreateRoomOptions = {}): void {
+    send({
+      type: ClientMsgType.CreateRoom,
+      payload: {
+        name,
+        client: clientInfo(),
+        profileId: loadProfileId(),
+        ...(opts.roomName ? { roomName: opts.roomName } : {}),
+        ...(opts.league ? { league: opts.league } : {}),
+        ...(opts.targeting ? { targeting: opts.targeting } : {}),
+        ...(opts.password ? { password: opts.password } : {}),
+      },
+    })
   }
 
-  function joinRoom(code: string, name: string): void {
+  function joinRoom(code: string, name: string, password?: string): void {
     const c = normalizeRoomCode(code)
     if (!c) return
-    send({ type: ClientMsgType.JoinRoom, payload: { code: c, name, client: clientInfo() } })
+    send({
+      type: ClientMsgType.JoinRoom,
+      payload: {
+        code: c,
+        name,
+        client: clientInfo(),
+        profileId: loadProfileId(),
+        ...(password ? { password } : {}),
+      },
+    })
   }
 
   function setReady(ready: boolean): void {
     send({ type: ClientMsgType.SetReady, payload: { ready } })
+  }
+
+  // ====== lobby list (block E): REST polling — browsing needs no room connection ======
+
+  async function loadRooms(league?: LeagueType): Promise<void> {
+    try {
+      const qs = league ? `?league=${encodeURIComponent(league)}` : ''
+      const res = await fetch(`/api/mp/rooms${qs}`)
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = (await res.json()) as { rooms?: RoomListItem[] }
+      roomList.value = Array.isArray(data.rooms) ? data.rooms : []
+      lobbyError.value = null
+    } catch (err) {
+      // Same degradation pattern as the leaderboard store: the last known list stays on screen,
+      // the failure is stated explicitly, and it goes to the warn channel (E2E watches errors).
+      lobbyError.value = err instanceof Error ? err.message : 'сеть недоступна'
+      console.warn(`Could not load room list: ${lobbyError.value}`)
+    }
+  }
+
+  function startLobbyPolling(league?: LeagueType, intervalMs = 3000): void {
+    stopLobbyPolling()
+    void loadRooms(league)
+    lobbyPollTimer = setInterval(() => void loadRooms(league), intervalMs)
+  }
+
+  function stopLobbyPolling(): void {
+    if (lobbyPollTimer) {
+      clearInterval(lobbyPollTimer)
+      lobbyPollTimer = null
+    }
   }
 
   function sendChat(text: string): void {
@@ -760,6 +824,7 @@ let rejectedSteps = new Set<number>()
   return {
     connected, room, myId, lastError, lastEvent, match, matchOverInfo, mpGameState, shadows,
     dropNotice, myOverCause, invalidMoveSeen, resyncCount, lockRejected, lostRoomCode, connTest, connTestRunning, startConnTest,
+    roomList, lobbyError, loadRooms, startLobbyPolling, stopLobbyPolling,
     me, inMatch, serverNow,
     ensureConnected, createRoom, joinRoom, setReady, sendChat, sendFastPhrase, lastPhrase, surrender, leaveRoom, disconnect,
     mpHandleCommand, mpTick, clearNotice, cellColor,

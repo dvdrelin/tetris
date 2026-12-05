@@ -6,6 +6,18 @@
 import { PieceType } from '../domain/types';
 import type { PieceTrace } from '../engine/game-engine';
 
+// ===== Block E: leagues, targeting, lobby =====
+
+/**
+ * Room league (GDD §3.1). `heads_up` is the 1v1 MVP mode; `shortlist` (4-player last-man-standing)
+ * and `bo4` (round series, first to 4 round wins) arrive with block E. The wire value is carried in
+ * `game_start` and the room snapshot so every client knows which rules the room plays under.
+ */
+export type LeagueType = 'heads_up' | 'shortlist' | 'bo4'
+
+/** Attack targeting (GDD §1.3). Heads-up is always `top` — there is only one opponent. */
+export type TargetingMode = 'top' | 'all' | 'random'
+
 // ===== Client → Server =====
 
 export enum ClientMsgType {
@@ -36,6 +48,16 @@ export interface CreateRoomPayload {
   name: string;
   /** MVP heads-up is 1v1; 2 keeps the door open for 4-player rooms later (GDD §3). */
   maxPlayers?: number;
+  /** Block E: the room's display name (host-set, ≤32 chars). Server default: `Комната <code>`. */
+  roomName?: string;
+  /** Block E: league the room plays under. Default `heads_up`; shortlist/bo4 rooms wait for their rules. */
+  league?: LeagueType;
+  /** Block E: attack targeting for 4-player rooms. Heads-up forces `top` (GDD §1.3). */
+  targeting?: TargetingMode;
+  /** Block E: optional 4-digit password (GDD room card 🔒). Never sent back to clients. */
+  password?: string;
+  /** Block E: the joiner's persistent anonymous profile id (localStorage), for ratings later. */
+  profileId?: string;
   client?: ClientInfoPayload;
 }
 
@@ -43,6 +65,10 @@ export interface JoinRoomPayload {
   /** Room code as shown to the host (case-insensitive on the wire, normalized by the server). */
   code: string;
   name: string;
+  /** Block E: required only when the room was created with a password. */
+  password?: string;
+  /** Block E: the joiner's persistent anonymous profile id. */
+  profileId?: string;
   client?: ClientInfoPayload;
 }
 
@@ -220,6 +246,8 @@ export interface RoomPlayerRef {
   connected: boolean;
   /** Seat assigned at join (0-based); stable for the life of the room. */
   playerIndex: number;
+  /** Block E: the seat's persistent anonymous profile id (absent for legacy clients). */
+  profileId?: string;
 }
 
 export interface RoomSnapshot {
@@ -229,6 +257,27 @@ export interface RoomSnapshot {
   players: RoomPlayerRef[];
   /** Last ~20 room-chat messages, oldest first (a late joiner sees context). */
   chat: ChatMessagePayload[];
+  /** Block E: the room's display name (host-set or `Комната <code>`). */
+  name: string;
+  /** Block E: league the room plays under. */
+  league: LeagueType;
+  /** Block E: attack targeting (heads-up is always `top`). */
+  targeting: TargetingMode;
+  /** Block E: true when the room was created with a password (the password itself never travels). */
+  locked: boolean;
+}
+
+/** One row of the public lobby list (GET /api/mp/rooms). No passwords, no player ids. */
+export interface RoomListItem {
+  code: string;
+  name: string;
+  league: LeagueType;
+  targeting: TargetingMode;
+  locked: boolean;
+  players: number;
+  maxPlayers: number;
+  phase: RoomPhase;
+  hostName: string;
 }
 
 export interface RoomCreatedPayload {
@@ -285,7 +334,8 @@ export interface GameStartPayload {
   /** Wall-clock ms when the round must start; clients align their tick clocks to it. */
   startTime: number;
   playerIndex: number; // recipient-specific
-  league: 'heads_up';
+  /** Block E: the league this match runs under (block E stages: only `heads_up` starts for now). */
+  league: LeagueType;
 }
 
 export type MatchOverReason = 'surrender' | 'forfeit' | 'survival' | 'points' | 'topout';
@@ -386,6 +436,8 @@ export enum MpErrorCode {
   RoomNotFound = 'room_not_found',
   BadToken = 'bad_token',
   RoomFull = 'room_full',
+  /** Block E: the room has a password and the join carried none or the wrong one. */
+  RoomLocked = 'room_locked',
   BadPhase = 'bad_phase',
   NotInRoom = 'not_in_room',
   BadMessage = 'bad_message', // unknown type / malformed payload

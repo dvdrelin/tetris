@@ -153,6 +153,115 @@ describe('room creation and join', () => {
   })
 })
 
+describe('block E: leagues, lobby list, passwords, profile ids', () => {
+  test('create defaults to heads_up/top with the default name and an unlocked room', () => {
+    const server = newServer()
+    const { snapshot, code } = createRoom(server)
+    expect(snapshot.league).toBe('heads_up')
+    expect(snapshot.targeting).toBe('top')
+    expect(snapshot.name).toBe(`Комната ${code}`)
+    expect(snapshot.locked).toBe(false)
+    expect(server.listRooms()).toHaveLength(1)
+  })
+
+  test('a shortlist room defaults to 4 seats and keeps the requested targeting', () => {
+    const server = newServer()
+    const ws = connect(server)
+    ws.emitMessage({
+      type: ClientMsgType.CreateRoom,
+      payload: { name: 'Host', league: 'shortlist', targeting: 'all', roomName: 'Королевская' },
+    })
+    const snapshot = ws.lastOf(ServerMsgType.RoomCreated).payload.room
+    expect(snapshot.league).toBe('shortlist')
+    expect(snapshot.targeting).toBe('all')
+    expect(snapshot.name).toBe('Королевская')
+    expect(snapshot.maxPlayers).toBe(4)
+  })
+
+  test('heads-up forces top targeting even when the client asks otherwise', () => {
+    const server = newServer()
+    const ws = connect(server)
+    ws.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'heads_up', targeting: 'random' } })
+    const snapshot = ws.lastOf(ServerMsgType.RoomCreated).payload.room
+    expect(snapshot.targeting).toBe('top')
+  })
+
+  test('unknown league or targeting is rejected as bad_request', () => {
+    const server = newServer()
+    const ws = connect(server)
+    ws.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'battle_royale' } })
+    expect(ws.lastOf(ServerMsgType.Error).payload.code).toBe(MpErrorCode.BadRequest)
+    ws.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'bo4', targeting: 'none' } })
+    expect(ws.lastOf(ServerMsgType.Error).payload.code).toBe(MpErrorCode.BadRequest)
+    expect(server.roomCount).toBe(0)
+  })
+
+  test('a password room admits only the right password (room_locked otherwise)', () => {
+    const server = newServer()
+    const hostWs = connect(server)
+    hostWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host2', password: '4321' } })
+    const locked = hostWs.lastOf(ServerMsgType.RoomCreated).payload.room
+    expect(locked.locked).toBe(true)
+    expect((locked as unknown as Record<string, unknown>).password).toBeUndefined() // the password itself never travels
+    joinRoom(server, locked.code, 'NoPass') // join without a password is refused
+    expect(server.roomCount).toBe(1)
+    const wrong = connect(server)
+    wrong.emitMessage({ type: ClientMsgType.JoinRoom, payload: { code: locked.code, name: 'Wrong', password: '9999' } })
+    expect(wrong.lastOf(ServerMsgType.Error).payload.code).toBe(MpErrorCode.RoomLocked)
+    const ok = connect(server)
+    ok.emitMessage({ type: ClientMsgType.JoinRoom, payload: { code: locked.code, name: 'Right', password: '4321' } })
+    expect(ok.lastOf(ServerMsgType.RoomCreated)).toBeTruthy()
+    // A non-4-digit password at creation is rejected outright.
+    const badWs = connect(server)
+    badWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'X', password: '12' } })
+    expect(badWs.lastOf(ServerMsgType.Error).payload.code).toBe(MpErrorCode.BadRequest)
+  })
+
+  test('profileId rides to the roster sanitized, and junk is dropped', () => {
+    const server = newServer()
+    const ws = connect(server)
+    ws.emitMessage({
+      type: ClientMsgType.CreateRoom,
+      payload: { name: 'Host', profileId: 'good_id-123456' },
+    })
+    const junkWs = connect(server)
+    junkWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Junk', profileId: '!! x' } })
+    const snapshot = ws.lastOf(ServerMsgType.RoomCreated).payload.room
+    expect(snapshot.players[0].profileId).toBe('good_id-123456')
+    // Punctuation and spaces are stripped; what remains is under the 8-char floor → dropped.
+    expect(junkWs.lastOf(ServerMsgType.RoomCreated).payload.room.players[0].profileId).toBeUndefined()
+  })
+
+  test('listRooms projects the public shape: no passwords, no ids, league filter works', () => {
+    const server = newServer()
+    const hostWs = connect(server)
+    hostWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', roomName: 'Первая', password: '1111' } })
+    const first = hostWs.lastOf(ServerMsgType.RoomCreated).payload.room as { code: string }
+    const boWs = connect(server)
+    boWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Bo', league: 'bo4', targeting: 'random' } })
+    const all = server.listRooms()
+    expect(all).toHaveLength(2)
+    const row = all.find((r) => r.code === first.code)!
+    expect(row).toMatchObject({ name: 'Первая', league: 'heads_up', targeting: 'top', locked: true, players: 1, maxPlayers: 2, phase: 'lobby', hostName: 'Host' })
+    expect(JSON.stringify(row)).not.toMatch(/1111/)
+    const bo4 = server.listRooms('bo4')
+    expect(bo4).toHaveLength(1)
+    expect(bo4[0]).toMatchObject({ league: 'bo4', targeting: 'random', locked: false })
+  })
+
+  test('non-heads-up rooms stay in the lobby (their rules arrive with stages E2/E3)', () => {
+    const server = newServer()
+    const hostWs = connect(server)
+    hostWs.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', league: 'shortlist' } })
+    const code = hostWs.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const guest = joinRoom(server, code, 'Guest')
+    hostWs.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    guest.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    expect(hostWs.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('lobby')
+    expect(hostWs.of(ServerMsgType.GameStart)).toHaveLength(0)
+  })
+})
+
 describe('chat', () => {
   test('lobby chat is broadcast (sender included) and lands in the join-time history', () => {
     const server = newServer()

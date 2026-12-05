@@ -21,6 +21,7 @@ import {
   PieceLockPayload, PieceType, ConnTestPayload, ConnTestAckPayload, ConnTransportStats, MpErrorPayload,
   ClientInfoPayload, PieceTrace, ClientDiagPayload, PIECE_SHAPES, GAME_CONFIG,
   normalizeRoomCode, normalizePlayerName,
+  LeagueType, TargetingMode, RoomListItem,
 } from '@neon-tetris/shared'
 import { RateLimiter } from '../middleware/rate-limit'
 import { MP_CONFIG } from '../config/mpConfig'
@@ -64,6 +65,8 @@ interface PlayerSlot {
   reportedLines: number
   /** Which frontend build this seat came from — written into the match log header. */
   client?: ClientInfoPayload
+  /** Block E: the seat's persistent anonymous profile id (ratings key on it; untrusted input). */
+  profileId?: string
 }
 
 interface Room {
@@ -74,6 +77,14 @@ interface Room {
   players: PlayerSlot[]
   chat: ChatMessagePayload[]
   createdAt: number
+  /** Block E: display name (host-set or `Комната <code>`), sanitized like any client text. */
+  name: string
+  /** Block E: league the room plays under (GDD §3.1). */
+  league: LeagueType
+  /** Block E: attack targeting (heads-up forces `top`, GDD §1.3). */
+  targeting: TargetingMode
+  /** Block E: 4-digit password or null. Never leaves the server (only `locked` is exposed). */
+  password: string | null
 }
 
 export interface RoomServerOptions {
@@ -154,6 +165,27 @@ export class RoomServer {
     return n
   }
 
+  /**
+   * Block E: the public lobby list (GET /api/mp/rooms). Projection only — no passwords, no player
+   * ids, no chat. Oldest room first so the list is stable while players browse it.
+   */
+  listRooms(league?: LeagueType): RoomListItem[] {
+    const rooms = [...this.rooms.values()]
+      .filter((r) => !league || r.league === league)
+      .sort((a, b) => a.createdAt - b.createdAt)
+    return rooms.map((r) => ({
+      code: r.code,
+      name: r.name,
+      league: r.league,
+      targeting: r.targeting,
+      locked: r.password !== null,
+      players: r.players.length,
+      maxPlayers: r.maxPlayers,
+      phase: r.phase,
+      hostName: r.players.find((p) => p.host)?.name ?? r.players[0]?.name ?? '',
+    }))
+  }
+
   // ====== connection lifecycle ======
 
   handleConnection(ws: ClientSocket): void {
@@ -205,16 +237,50 @@ export class RoomServer {
 
   // ====== room commands ======
 
-  private createRoom(ws: ClientSocket, payload: { name?: string; maxPlayers?: number; client?: ClientInfoPayload } | undefined): void {
+  private createRoom(
+    ws: ClientSocket,
+    payload: {
+      name?: string; maxPlayers?: number; client?: ClientInfoPayload;
+      roomName?: string; league?: LeagueType; targeting?: TargetingMode; password?: string; profileId?: string;
+    } | undefined,
+  ): void {
     if (this.findPlayer(ws)) {
       this.sendError(ws, MpErrorCode.BadPhase, 'Leave the current room first')
       return
     }
+    // Missing league/targeting default (heads-up / top); a *present* unknown value is rejected.
+    const league = payload?.league == null ? 'heads_up' as LeagueType : normalizeLeague(payload.league)
+    if (!league) {
+      this.sendError(ws, MpErrorCode.BadRequest, 'Unknown league (heads_up | shortlist | bo4)')
+      return
+    }
+    // Heads-up has exactly one opponent, so targeting is forced to `top` (GDD §1.3/§3.1 summary).
+    const targeting = league === 'heads_up'
+      ? 'top' as TargetingMode
+      : payload?.targeting == null ? 'top' as TargetingMode : normalizeTargeting(payload.targeting)
+    if (!targeting) {
+      this.sendError(ws, MpErrorCode.BadRequest, 'Unknown targeting mode (top | all | random)')
+      return
+    }
+    if (payload?.password !== undefined && payload.password !== null && payload.password !== '') {
+      if (!isRoomPassword(payload.password)) {
+        this.sendError(ws, MpErrorCode.BadRequest, 'Password must be 4 digits')
+        return
+      }
+    }
     const name = normalizePlayerName(payload?.name)
-    const maxPlayers = clampInt(payload?.maxPlayers, MP_CONFIG.defaultMaxPlayers, 2, MP_CONFIG.maxPlayersCap)
+    // Per-league defaults: shortlist is the 4-player FFA room (GDD §3.1), everything else is 1v1.
+    const defaultMax = league === 'shortlist' ? 4 : MP_CONFIG.defaultMaxPlayers
+    const maxPlayers = clampInt(payload?.maxPlayers, defaultMax, 2, MP_CONFIG.maxPlayersCap)
     const code = this.generateCode()
-    const room: Room = { code, phase: 'lobby', maxPlayers, players: [], chat: [], createdAt: this.now() }
-    const slot = this.addPlayer(room, ws, name, true, this.clientStamp(payload?.client))
+    const room: Room = {
+      code, phase: 'lobby', maxPlayers, players: [], chat: [], createdAt: this.now(),
+      name: normalizeRoomName(payload?.roomName) || `Комната ${code}`,
+      league,
+      targeting,
+      password: payload?.password ? String(payload.password) : null,
+    }
+    const slot = this.addPlayer(room, ws, name, true, this.clientStamp(payload?.client), sanitizeProfileId(payload?.profileId))
     this.rooms.set(code, room)
     this.send(ws, {
       type: ServerMsgType.RoomCreated,
@@ -222,7 +288,10 @@ export class RoomServer {
     })
   }
 
-  private joinRoom(ws: ClientSocket, payload: { code?: string; name?: string; client?: ClientInfoPayload } | undefined): void {
+  private joinRoom(
+    ws: ClientSocket,
+    payload: { code?: string; name?: string; client?: ClientInfoPayload; password?: string; profileId?: string } | undefined,
+  ): void {
     if (this.findPlayer(ws)) {
       this.sendError(ws, MpErrorCode.BadPhase, 'Leave the current room first')
       return
@@ -231,6 +300,12 @@ export class RoomServer {
     const room = code ? this.rooms.get(code) : undefined
     if (!room) {
       this.sendError(ws, MpErrorCode.RoomNotFound, 'No room with this code')
+      return
+    }
+    // Block E: a locked room admits only the right password. The password itself never travels in
+    // snapshots — the list and the roster only say `locked: true`.
+    if (room.password && room.password !== payload?.password) {
+      this.sendError(ws, MpErrorCode.RoomLocked, 'Комната защищена паролем')
       return
     }
     // Joining is open in the lobby *and* in the `over` phase. A player whose match ended on a
@@ -246,7 +321,7 @@ export class RoomServer {
       this.sendError(ws, MpErrorCode.RoomFull, 'Room is full')
       return
     }
-    const slot = this.addPlayer(room, ws, normalizePlayerName(payload?.name), false, this.clientStamp(payload?.client))
+    const slot = this.addPlayer(room, ws, normalizePlayerName(payload?.name), false, this.clientStamp(payload?.client), sanitizeProfileId(payload?.profileId))
     this.send(ws, {
       type: ServerMsgType.RoomCreated, // joiner gets the same envelope: room + personal token
       payload: { room: this.snapshot(room), token: slot.token, playerId: slot.id },
@@ -652,6 +727,9 @@ export class RoomServer {
 
   private maybeStart(room: Room): void {
     if (room.phase !== 'lobby') return
+    // Block E staging: shortlist/bo4 rooms exist and are listed, but their match rules arrive with
+    // the E2/E3 stages — until then only heads-up rooms actually start.
+    if (room.league !== 'heads_up') return
     if (room.players.length < MP_CONFIG.minPlayersToStart) return
     if (room.players.some((p) => !p.ready || !p.connected)) return
 
@@ -888,7 +966,10 @@ export class RoomServer {
     return clean ? { app: clean } : undefined
   }
 
-  private addPlayer(room: Room, ws: ClientSocket, name: string, host: boolean, client?: ClientInfoPayload): PlayerSlot {
+  private addPlayer(
+    room: Room, ws: ClientSocket, name: string, host: boolean,
+    client?: ClientInfoPayload, profileId?: string,
+  ): PlayerSlot {
     const nextIndex = room.players.reduce((m, p) => Math.max(m, p.playerIndex), -1) + 1
     const slot: PlayerSlot = {
       id: randomUUID(),
@@ -902,6 +983,7 @@ export class RoomServer {
       graceTimer: null,
       reportedLines: 0,
       ...(client?.app ? { client: { app: client.app } } : {}),
+      ...(profileId ? { profileId } : {}),
     }
     room.players.push(slot)
     this.socketToPlayer.set(ws, { code: room.code, playerId: slot.id })
@@ -947,7 +1029,10 @@ export class RoomServer {
   }
 
   private ref(slot: PlayerSlot) {
-    return { id: slot.id, name: slot.name, host: slot.host, ready: slot.ready, connected: slot.connected, playerIndex: slot.playerIndex }
+    return {
+      id: slot.id, name: slot.name, host: slot.host, ready: slot.ready, connected: slot.connected,
+      playerIndex: slot.playerIndex, ...(slot.profileId ? { profileId: slot.profileId } : {}),
+    }
   }
 
   private snapshot(room: Room): RoomSnapshot {
@@ -957,6 +1042,10 @@ export class RoomServer {
       maxPlayers: room.maxPlayers,
       players: room.players.map((p) => this.ref(p)),
       chat: [...room.chat],
+      name: room.name,
+      league: room.league,
+      targeting: room.targeting,
+      locked: room.password !== null,
     }
   }
 
@@ -1029,6 +1118,44 @@ export class RoomServer {
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
   return Math.min(max, Math.max(min, Math.floor(value)))
+}
+
+// ====== block E: league / targeting / lobby sanitizers ======
+
+const LEAGUE_SET = new Set<string>(['heads_up', 'shortlist', 'bo4'])
+const TARGETING_SET = new Set<string>(['top', 'all', 'random'])
+
+/** Known league or null (unknown/missing values never reach a room). */
+export function normalizeLeague(value: unknown): LeagueType | null {
+  return typeof value === 'string' && LEAGUE_SET.has(value) ? (value as LeagueType) : null
+}
+
+/** Known targeting mode or null. */
+export function normalizeTargeting(value: unknown): TargetingMode | null {
+  return typeof value === 'string' && TARGETING_SET.has(value) ? (value as TargetingMode) : null
+}
+
+export const ROOM_NAME_MAX = 32
+
+/** Room display name: control characters stripped, trimmed, capped. Empty result → caller's default. */
+export function normalizeRoomName(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, ROOM_NAME_MAX)
+}
+
+/** Room password: exactly 4 digits (GDD room card 🔒). */
+export function isRoomPassword(raw: unknown): raw is string {
+  return typeof raw === 'string' && /^\d{4}$/.test(raw)
+}
+
+/**
+ * Profile id is an untrusted pseudonym, not a credential: keep the safe alphabet only, cap the
+ * length, and drop anything too short to be one (the client module generates 36-char uuids).
+ */
+export function sanitizeProfileId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const clean = raw.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)
+  return clean.length >= 8 ? clean : undefined
 }
 
 const PIECE_TYPE_SET = new Set<string>(['I', 'O', 'T', 'S', 'Z', 'J', 'L'])

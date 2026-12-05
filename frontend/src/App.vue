@@ -5,10 +5,11 @@ import { useMultiplayerStore } from './stores/multiplayerStore'
 import MenuView from './components/MenuView.vue'
 import GameView from './components/GameView.vue'
 import LeaderboardView from './components/LeaderboardView.vue'
+import LobbyView from './components/LobbyView.vue'
 import RoomView from './components/RoomView.vue'
 import MultiplayerGameView from './components/MultiplayerGameView.vue'
 
-type ViewName = 'menu' | 'game' | 'leaderboard' | 'room' | 'mp-game'
+type ViewName = 'menu' | 'game' | 'leaderboard' | 'lobby' | 'room' | 'mp-game'
 
 interface BgParticle {
   x: number
@@ -39,8 +40,25 @@ export default defineComponent({
       },
     )
 
+    // Block E: the lobby hands over to the room screen the moment a join/create lands, and a
+    // player who left the room returns to the lobby list (not to a dead room screen).
+    watch(
+      () => !!mpStore.room,
+      (hasRoom, wasInRoom) => {
+        if (hasRoom && !wasInRoom && (currentView.value === 'lobby' || currentView.value === 'menu')) {
+          currentView.value = 'room'
+        } else if (!hasRoom && wasInRoom && currentView.value === 'room') {
+          currentView.value = 'lobby'
+        }
+      },
+    )
+
     function showRoom() {
       currentView.value = 'room'
+    }
+
+    function showLobby() {
+      currentView.value = 'lobby'
     }
 
     function backToRoom() {
@@ -174,6 +192,7 @@ export default defineComponent({
       showGame,
       showMainMenu,
       showRoom,
+      showLobby,
       backToRoom,
       goToLeaderboard,
     }
@@ -182,6 +201,7 @@ export default defineComponent({
     MenuView,
     GameView,
     LeaderboardView,
+    LobbyView,
     RoomView,
     MultiplayerGameView,
   },
@@ -190,8 +210,9 @@ export default defineComponent({
 
 <template>
   <div id="app-root">
-    <MenuView v-if="currentView === 'menu'" @start="showGame" @leaderboard="goToLeaderboard" @multiplayer="showRoom" />
+    <MenuView v-if="currentView === 'menu'" @start="showGame" @leaderboard="goToLeaderboard" @multiplayer="showLobby" />
     <GameView v-else-if="currentView === 'game'" @menu="showMainMenu" />
+    <LobbyView v-else-if="currentView === 'lobby'" @menu="showMainMenu" />
     <RoomView v-else-if="currentView === 'room'" @menu="showMainMenu" />
     <MultiplayerGameView v-else-if="currentView === 'mp-game'" @room="backToRoom" />
     <LeaderboardView v-else @menu="showMainMenu" />

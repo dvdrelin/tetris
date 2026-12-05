@@ -54,6 +54,10 @@ function roomSnapshot(over: Partial<RoomSnapshot> = {}): RoomSnapshot {
       { id: 'p2', name: 'Guest', host: false, ready: false, connected: true, playerIndex: 1 },
     ],
     chat: [],
+    name: 'Комната AB12',
+    league: 'heads_up',
+    targeting: 'top',
+    locked: false,
     ...over,
   }
 }
@@ -83,8 +87,35 @@ describe('connection and room join', () => {
   test('createRoom sends the wire message after the socket opens', () => {
     const store = setupStore()
     store.createRoom('Хост')
-    expect(ws().lastSent()).toEqual({ type: ClientMsgType.CreateRoom, payload: { name: 'Хост', client: { app: 'dev' } } })
+    const msg = ws().lastSent()
+    expect(msg.type).toBe(ClientMsgType.CreateRoom)
+    expect(msg.payload.name).toBe('Хост')
+    expect(msg.payload.client).toEqual({ app: 'dev' })
+    // Block E: the persistent anonymous profile id rides along with create/join (and is stored).
+    expect(msg.payload.profileId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(localStorage.getItem('neon-tetris.profileId')).toBe(msg.payload.profileId)
     expect(store.connected).toBe(true)
+  })
+
+  test('createRoom carries the modal options (name, league, targeting, password)', () => {
+    const store = setupStore()
+    store.createRoom('Хост', { roomName: 'Вечерняя битва', league: 'shortlist', targeting: 'all', password: '1234' })
+    expect(ws().lastSent().payload).toMatchObject({
+      roomName: 'Вечерняя битва',
+      league: 'shortlist',
+      targeting: 'all',
+      password: '1234',
+    })
+  })
+
+  test('joinRoom carries the code, the optional password and the profile id', () => {
+    const store = setupStore()
+    store.joinRoom('ab-12', 'Гость', '4321')
+    expect(ws().lastSent()).toEqual({
+      type: ClientMsgType.JoinRoom,
+      payload: expect.objectContaining({ code: 'AB12', name: 'Гость', password: '4321' }),
+    })
+    expect(ws().lastSent().payload.profileId).toMatch(/^[0-9a-f-]{36}$/)
   })
 
   test('room_created binds room, myId and persists the rejoin token', () => {
@@ -121,6 +152,68 @@ describe('connection and room join', () => {
     expect(store.room).toBeNull()
     expect(store.me).toBeNull()
     expect(sessionStorage.getItem('nt_mp_rejoin')).toBeNull()
+  })
+})
+
+describe('lobby list (block E)', () => {
+  const RealFetch = globalThis.fetch
+
+  afterEach(() => {
+    globalThis.fetch = RealFetch
+    jest.restoreAllMocks()
+  })
+
+  test('loadRooms fills the list from GET /api/mp/rooms', async () => {
+    const store = setupStore()
+    const rooms = [{ code: 'AB12', name: 'Битва', league: 'heads_up', targeting: 'top', locked: false, players: 1, maxPlayers: 2, phase: 'lobby', hostName: 'Host' }]
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ rooms }) }))
+    await store.loadRooms()
+    expect(store.roomList).toEqual(rooms)
+    expect(store.lobbyError).toBeNull()
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/mp/rooms')
+  })
+
+  test('loadRooms filters by league on the wire', async () => {
+    const store = setupStore()
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ rooms: [] }) }))
+    await store.loadRooms('shortlist')
+    expect(globalThis.fetch).toHaveBeenCalledWith('/api/mp/rooms?league=shortlist')
+  })
+
+  test('a failed fetch keeps the last list, states the error and warns (never console.error)', async () => {
+    const store = setupStore()
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ rooms: [{ code: 'AB12' }] }) }))
+    await store.loadRooms()
+    expect(store.roomList).toHaveLength(1)
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    // @ts-expect-error test double
+    globalThis.fetch = jest.fn(async () => { throw new Error('offline') })
+    await store.loadRooms()
+    expect(store.roomList).toHaveLength(1) // the last known list stays on screen
+    expect(store.lobbyError).toBe('offline')
+    expect(warn).toHaveBeenCalled()
+  })
+
+  test('startLobbyPolling loads at once and repeats; stopLobbyPolling halts it', async () => {
+    jest.useFakeTimers()
+    const store = setupStore()
+    const fetchMock = jest.fn(async () => ({ ok: true, json: async () => ({ rooms: [] }) }))
+    // @ts-expect-error test double
+    globalThis.fetch = fetchMock
+    store.startLobbyPolling('heads_up', 3000)
+    await Promise.resolve() // let the immediate load settle
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    jest.advanceTimersByTime(3000)
+    await Promise.resolve()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    store.stopLobbyPolling()
+    jest.advanceTimersByTime(9000)
+    await Promise.resolve()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    jest.useRealTimers()
   })
 })
 

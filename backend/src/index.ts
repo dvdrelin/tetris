@@ -8,6 +8,7 @@ import { RoomServer } from './servers/roomServer'
 import { createGameRouter } from './routes/gameRouter'
 import { createHealthRouter } from './routes/healthRouter'
 import { createMpLogRouter } from './routes/mpLogRouter'
+import { createMpRoomsRouter } from './routes/mpRoomsRouter'
 import { RateLimiter } from './middleware/rate-limit'
 import { MP_CONFIG } from './config/mpConfig'
 import { MatchLogStore } from './services/matchLog'
@@ -68,6 +69,10 @@ app.use('/api', createGameRouter(scoreService, { scoreLimiter }))
 
 // MP match-log API (read-only, MP_ADMIN_TOKEN-protected; 503 when no token is configured).
 app.use('/api/mp', createMpLogRouter(matchLog, { adminToken: MP_CONFIG.logAdminToken }))
+
+// Block E: the public lobby room list (polled by the lobby screen; public by design — the list
+// carries no passwords, ids or chat, only what a room card needs).
+app.use('/api/mp', createMpRoomsRouter(roomServer))
 
 // Serve frontend static files in production
 app.use(express.static(FRONTEND_DIST))
