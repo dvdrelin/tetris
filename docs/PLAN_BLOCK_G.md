@@ -112,6 +112,24 @@
   получает удвоенный негатив на вердикте серии.
 - Гейты: backend jest, `tsc --noEmit`.
 
+  **Статус: ✅ 2026-12-05.** `Room.disconnectedSeats: Set<string>` (init в ДВУХ местах создания
+  комнаты: `createRoom` и `seatMatchedRoom` — блок F); метки ставятся в `eliminateSeat`
+  ('disconnect'/'reload') и в heads_up-ветке `finalizeDisconnect` ('disconnect_timeout'; там
+  S=1/0 — арифметически no-op, но для согласованности); чистятся на старте серии (bo4-ветка
+  `maybeStart`), на старте матча (single-round) и в `reopenLobby` (рематч); `startRound` НЕ
+  чистит — в bo4 метка живёт всю серию. `rateMatch` передаёт `disconnected` в participants
+  (штраф в `applyMatchResults` уже был — profileService в G2 не менялся).
+  Тесты: `roomServer.test.ts` +7 (backend **238** = 231+7; tsc 0): 4-игроковый shortlist —
+  штраф кусает 3-е место (−32/3 против −16/3 без штрафа); reload штрафует; surrender/left —
+  нет (контролы); bo4 — метка переживает раунды, серия штрафуется на вердикте (−8 против −4);
+  рематч чистит метки (второй матч рейтингует по оставшимся MMR); heads_up — ±24 без изменений.
+  **Решения по ходу (для ревью):** (1) в tie-break рангов выбывших последний выбывший выше —
+  ушедший первым при равенстве линий оказывается последним (S=0, штраф no-op); штраф «кусает»
+  только на средних местах — тесты это учитывают (порядок элиминаций B→C→D). (2) profileId —
+  минимум 8 символов (`PROFILE_ID_RE`), тесты используют `pid-000X`. (3) Второй матч
+  рейтингует по MMR, оставшимся после первого — ожидание пересчитывается из снапшота стора
+  (`ffaExpectedScore`/`mmrDelta`), не хардкод.
+
 ### G3 — Поля профиля + PC-EXP бонус (backend + shared + зеркало типов фронта) — ~180 строк + ~12 тестов
 - `shared/src/domain/rating.ts`: константа `EXP_PER_PERFECT_CLEAR = 10` (§2.1) рядом с
   `durationBonus`. **После правок shared: `npm.cmd run build:shared` перед backend
