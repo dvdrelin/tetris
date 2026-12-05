@@ -247,6 +247,50 @@ describe('block H: best_score accumulation', () => {
   })
 })
 
+// Hygiene (PLAN_BLOCK_H H3 note): lifetime counters must never absorb garbage numbers —
+// NaN/Infinity/negative inputs floor to zero and never poison later accumulation.
+test('garbage numeric inputs never poison the lifetime counters', () => {
+  const db = tempDb()
+  try {
+    const svc = new ProfileService({ dbPath: db.path })
+    svc.applyMatchResults({
+      league: 'heads_up',
+      durationMs: 0,
+      participants: [
+        {
+          playerId: 'p1', profileId: 'pid-a', name: 'Alice', placement: 1,
+          lines: Number.NaN, perfectClears: Number.NaN,
+          attacksSent: Number.POSITIVE_INFINITY, attacksNullified: -5, score: Number.NaN,
+        },
+        { playerId: 'p2', profileId: 'pid-b', name: 'Bob', placement: 2, lines: 0 },
+      ],
+    })
+    const a = svc.getProfile('pid-a')!
+    expect(a.totalLinesCleared).toBe(0)
+    expect(a.perfectClears).toBe(0)
+    expect(a.totalAttacksSent).toBe(0)
+    expect(a.totalAttacksNullified).toBe(0)
+    expect(a.bestScore).toBe(0)
+    expect(Number.isFinite(a.exp)).toBe(true) // the PC EXP bonus can't leak NaN into EXP
+    // A later valid match accumulates on top of the clean zeros.
+    svc.applyMatchResults({
+      league: 'heads_up',
+      durationMs: 0,
+      participants: [
+        { playerId: 'p1', profileId: 'pid-a', name: 'Alice', placement: 1, lines: 3, perfectClears: 1, attacksSent: 2, score: 120 },
+        { playerId: 'p2', profileId: 'pid-b', name: 'Bob', placement: 2, lines: 0 },
+      ],
+    })
+    const a2 = svc.getProfile('pid-a')!
+    expect(a2.totalLinesCleared).toBe(3)
+    expect(a2.perfectClears).toBe(1)
+    expect(a2.totalAttacksSent).toBe(2)
+    expect(a2.bestScore).toBe(120)
+  } finally {
+    db.cleanup()
+  }
+})
+
 describe('block E5: applyMatchResults — heads-up (classic ELO, K=48)', () => {
   test('equal-MMR 1v1: winner +24, loser -24, rating conserved', () => {
     const { svc, db } = service()
