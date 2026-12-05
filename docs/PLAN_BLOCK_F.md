@@ -1,6 +1,6 @@
 # План блока F — Матчмейкинг (утверждён владельцем 2026-12-05)
 
-> Статус: **в работе** (ветка `dev/block-f`). F1 ✅ 2026-12-05; далее F2–F4.
+> Статус: **в работе** (ветка `dev/block-f`). F1 ✅, F2 ✅ 2026-12-05; далее F3–F4.
 > Спецификация: `design.game/05_RATING_ELO_SYSTEM.md` §4 (строки ~165–227).
 > База: `dev/block-e` (PR #2 → develop на ревью; **ветку dev/block-e не трогать до мерджа**).
 > После мерджа PR #2 — база F становится `develop` (rebase/retarget).
@@ -52,6 +52,22 @@
   отказавший выходит из очереди.
 - Дисконнект из очереди → удаление; из комнаты → существующий grace/forfeit (не трогать).
 - Рейтинги E5 работают автоматически (обычная комната → matchOver → rateMatch).
+
+  **Статус: ✅ 2026-12-05.** RoomServer: dispatch 4 queue-сообщений, queueJoin/queueLeave/
+  queueConfirm/queueDecline, handleMatchFound (match_found + queue_status found + окно
+  подтверждения), seatMatchedRoom (комната из очереди, первый севший = host с его targeting,
+  авто-ready, maybeStart), collapseMatch (отказ/таймаут/дисконнект/вход в комнату — остальные
+  возвращаются в очередь с сохранённым joined_at и получают queue_status queued), хук в
+  onSocketClosed (дисконнект из очереди = удаление без grace), dropFromQueue при create/join/
+  spectate. index.ts: один Matchmaker на процесс, onMatchFound → roomServer.handleMatchFound,
+  matchmaker.start(). matchLog: prematch-событие `mm_seated`. Тесты:
+  mpMatchmakerIntegration.test.ts — 11 тестов (backend 223 = 212+11; frontend 301; tsc/
+  vue-tsc/build/playwright 65 — зелёные).
+  **Решения по ходу (для ревью):** (1) при коллапсе таймаута выходят неподтвердившие,
+  подтвердившиеся возвращаются в очередь; (2) reconnect с тем же profileId при полуживом сокете
+  перепривязывает сокет и сохраняет ожидание (иначе up-to-30s «already queued» до heartbeat);
+  (3) `matchConfirmMs` инжектится в RoomServerOptions (прецедент readyCheckTimeoutMs) — тесты
+  без реальных 10 с; (4) тикер-скан запускает index.ts (matchmaker.start()), не RoomServer.
 
 ### F3 — Фронтенд — ~350 строк + ~8 тестов
 - `multiplayerStore.ts`: refs `queueState`/`matchFound`, обработчики в `handleServerMessage`

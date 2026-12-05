@@ -6,6 +6,7 @@ import { join } from 'path'
 import { ScoreService } from './services/scoreService'
 import { ProfileService } from './services/profileService'
 import { RoomServer } from './servers/roomServer'
+import { Matchmaker } from './services/matchmaker'
 import { createGameRouter } from './routes/gameRouter'
 import { createHealthRouter } from './routes/healthRouter'
 import { createMpLogRouter } from './routes/mpLogRouter'
@@ -51,6 +52,17 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: MP_CONFIG.maxPaylo
 // any of them offline with `npm run mp:replay`.
 const matchLog = new MatchLogStore({ enabled: MP_CONFIG.logsEnabled, maxFiles: MP_CONFIG.logMaxFiles })
 const roomServer = new RoomServer({ matchLog, profileService })
+// Block F (05_RATING §4): the matchmaking queue — one Matchmaker for the whole process. Its scan
+// interval feeds formed matches into the room server, which announces them (match_found),
+// collects confirmations and seats the confirmed matches into fresh rooms (auto-ready). The
+// profile store is shared with rating (E5), so a seated match is rated automatically at match
+// over. The queue refuses to admit sockets without a profileId (owner decision).
+const matchmaker = new Matchmaker({
+  profileService,
+  onMatchFound: (proposal) => roomServer.handleMatchFound(proposal),
+})
+roomServer.attachMatchmaker(matchmaker)
+matchmaker.start()
 
 // Built SPA directory (production image: /app/frontend/dist).
 const FRONTEND_DIST = join(__dirname, '..', '..', 'frontend', 'dist')

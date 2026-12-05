@@ -101,14 +101,13 @@ export class Matchmaker {
   // ====== scan interval ======
 
   /**
-   * Start the periodic scan (§4.1: «каждые 2 секунды сервер сканирует очередь»). unref(): the
-   * timer must not hold the event loop open (tests, graceful shutdown). Idempotent.
+   * Start the periodic scan (§4.1: «каждые 2 секунды сервер сканирует очередь»). Every formed
+   * proposal is handed to `onMatchFound` (tick() fires it) — production only needs start(); tests
+   * drive tick() directly. unref(): the timer must not hold the event loop open. Idempotent.
    */
   start(): void {
     if (this.scanTimer) return
-    this.scanTimer = setInterval(() => {
-      for (const proposal of this.tick()) this.onMatchFound?.(proposal)
-    }, MP_CONFIG.queueScanMs)
+    this.scanTimer = setInterval(() => this.tick(), MP_CONFIG.queueScanMs)
     this.scanTimer.unref?.()
   }
 
@@ -191,10 +190,11 @@ export class Matchmaker {
   // ====== the scan ======
 
   /**
-   * One scan pass (§4.1): form every match the queues allow right now and return the proposals.
-   * Matched tickets leave their queue here — the integrator requeues or drops them depending on
-   * the confirm/decline outcome. Pure state transition + return value; the internal interval
-   * wrapper is what fires `onMatchFound`.
+   * One scan pass (§4.1): form every match the queues allow right now, hand each proposal to
+   * `onMatchFound` and return the same list. Matched tickets leave their queue here — the
+   * integrator requeues or drops them depending on the confirm/decline outcome. Both the interval
+   * (start()) and a direct call fire the callback exactly once per proposal, so tests can drive
+   * tick() by hand and still observe what production would deliver.
    */
   tick(): MatchProposal[] {
     const proposals: MatchProposal[] = []
@@ -228,6 +228,7 @@ export class Matchmaker {
         if (consumed.size > 0) this.removeProfiles(league, consumed)
       }
     }
+    for (const proposal of proposals) this.onMatchFound?.(proposal)
     return proposals
   }
 

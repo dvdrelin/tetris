@@ -32,6 +32,7 @@ import { BOOT_ID, RUNTIME_VERSION } from '../config/runtime'
 import { MatchState } from '../services/matchState'
 import { MatchLogStore } from '../services/matchLog'
 import { ProfileService } from '../services/profileService'
+import { Matchmaker, MatchProposal } from '../services/matchmaker'
 
 /** Minimal surface of a `ws` WebSocket used by the room logic (readyState 1 = OPEN). */
 export interface ClientSocket {
@@ -122,6 +123,19 @@ interface Room {
   seriesStartAt: number | null
 }
 
+/**
+ * Block F: a formed match waiting for every participant to confirm (or the window to lapse).
+ * The tickets already left the queue when the scan formed them — this record is the pending
+ * commitment: everyone confirms → seat into a room; one drops → the rest requeue (wait kept).
+ */
+interface PendingMatch {
+  proposal: MatchProposal
+  /** profileIds that confirmed so far. */
+  confirmed: Set<string>
+  /** Collapse timer for the confirm window (unref); null once fired or cancelled. */
+  timer: ReturnType<typeof setTimeout> | null
+}
+
 export interface RoomServerOptions {
   now?: () => number
   graceMs?: number
@@ -140,6 +154,17 @@ export interface RoomServerOptions {
    * unit tests stay silent and a missing store never breaks a match.
    */
   profileService?: ProfileService
+  /**
+   * Block F: the matchmaking queue. index.ts builds one Matchmaker for the process and attaches
+   * it (see `attachMatchmaker`); queue_join/leave/confirm/decline only work with one. Default:
+   * null (matchmaking off), so unit tests without a queue stay silent.
+   */
+  matchmaker?: Matchmaker
+  /**
+   * Block F: how long a pre-match popup waits for a confirmation before the match collapses
+   * (default MP_CONFIG.matchConfirmSec × 1000). Injectable so tests can keep the window short.
+   */
+  matchConfirmMs?: number
 }
 
 export class RoomServer {
@@ -176,6 +201,17 @@ export class RoomServer {
   private readonly matchLog: MatchLogStore
   /** Block E5: player profile store (rating/EXP). Null disables rating (tests, no store). */
   private readonly profileService: ProfileService | null
+  /**
+   * Block F: the matchmaking queue (attached after construction by index.ts; null = off). Queue
+   * sockets hold no seat, so they live apart from socketToPlayer — the two maps never overlap.
+   */
+  private matchmaker: Matchmaker | null
+  /** Block F: profileId → the queued socket that earned it (match_found delivery, reconnect). */
+  private queueSockets = new Map<string, { ws: ClientSocket; client?: ClientInfoPayload }>()
+  /** Block F: profileId → the pending match its player is confirming. */
+  private pendingMatches = new Map<string, PendingMatch>()
+  /** Block F: the pre-match confirmation window (ms). */
+  private readonly matchConfirmMs: number
 
   constructor(options: RoomServerOptions = {}) {
     this.now = options.now ?? (() => Date.now())
@@ -184,6 +220,8 @@ export class RoomServer {
     this.seedFn = options.seed ?? (() => randomInt(0, 2 ** 32)) // uint32 per GDD §2.2
     this.matchLog = options.matchLog ?? new MatchLogStore({ enabled: false })
     this.profileService = options.profileService ?? null
+    this.matchmaker = options.matchmaker ?? null
+    this.matchConfirmMs = options.matchConfirmMs ?? MP_CONFIG.matchConfirmSec * 1000
     this.msgLimiter = new RateLimiter({
       windowMs: MP_CONFIG.msgWindowMs,
       max: MP_CONFIG.msgMaxPerWindow,
@@ -287,6 +325,10 @@ export class RoomServer {
       case ClientMsgType.ConnTest: this.connTest(ws, msg.payload); break
       case ClientMsgType.ForceStart: this.forceStart(ws); break
       case ClientMsgType.SpectateRoom: this.spectateRoom(ws, msg.payload); break
+      case ClientMsgType.QueueJoin: this.queueJoin(ws, msg.payload); break
+      case ClientMsgType.QueueLeave: this.queueLeave(ws); break
+      case ClientMsgType.QueueConfirm: this.queueConfirm(ws); break
+      case ClientMsgType.QueueDecline: this.queueDecline(ws); break
       default:
         this.violate(ws, { code: MpErrorCode.BadMessage, message: 'Unknown message type' })
     }
@@ -301,6 +343,8 @@ export class RoomServer {
       roomName?: string; league?: LeagueType; targeting?: TargetingMode; password?: string; profileId?: string;
     } | undefined,
   ): void {
+    // Block F: a manual room entry ends the search (and collapses a pending match for the others).
+    this.dropFromQueue(ws)
     if (this.findPlayer(ws)) {
       this.sendError(ws, MpErrorCode.BadPhase, 'Leave the current room first')
       return
@@ -362,6 +406,8 @@ export class RoomServer {
     ws: ClientSocket,
     payload: { code?: string; name?: string; client?: ClientInfoPayload; password?: string; profileId?: string } | undefined,
   ): void {
+    // Block F: joining a room ends the search (like createRoom above).
+    this.dropFromQueue(ws)
     if (this.findPlayer(ws)) {
       this.sendError(ws, MpErrorCode.BadPhase, 'Leave the current room first')
       return
@@ -412,6 +458,8 @@ export class RoomServer {
     ws: ClientSocket,
     payload: { code?: string; name?: string; password?: string; client?: ClientInfoPayload } | undefined,
   ): void {
+    // Block F: watching a room ends the search too — a spectator is not looking for a match.
+    this.dropFromQueue(ws)
     if (this.findPlayer(ws)) {
       this.sendError(ws, MpErrorCode.BadPhase, 'Leave the current room first')
       return
@@ -1539,6 +1587,321 @@ export class RoomServer {
     this.updateReadyCheck(room)
   }
 
+  // ====== block F: matchmaking (05_RATING §4) ======
+
+  /**
+   * Block F: attach the process-wide Matchmaker after construction. index.ts builds the room
+   * server first (so the scan can feed proposals back into it) and attaches the queue right
+   * after; queue messages are refused with a bad_request until then. Idempotent.
+   */
+  attachMatchmaker(matchmaker: Matchmaker): void {
+    this.matchmaker = matchmaker
+  }
+
+  /**
+   * Block F: the scan formed a match — announce it to every participant (`queue_status` found +
+   * the `match_found` cards, §4.2) and arm the confirmation window. Public because the
+   * Matchmaker's scan calls it (wired in index.ts); tests drive `matchmaker.tick()` + this.
+   */
+  handleMatchFound(proposal: MatchProposal): void {
+    if (!this.matchmaker) return
+    const pending: PendingMatch = { proposal, confirmed: new Set(), timer: null }
+    for (const t of proposal.tickets) this.pendingMatches.set(t.profileId, pending)
+    // Defensive: a participant whose queue socket is already gone collapses the match on the
+    // spot (the rest requeue). Single-threaded Node makes this near-unreachable, but a popup
+    // must never wait for a ghost.
+    const missing = proposal.tickets
+      .filter((t) => !this.queueSockets.has(t.profileId))
+      .map((t) => t.profileId)
+    if (missing.length > 0) {
+      this.collapseMatch(pending, new Set(missing))
+      return
+    }
+    for (const t of proposal.tickets) {
+      const sock = this.queueSockets.get(t.profileId)
+      if (!sock) continue // unreachable after the check above; keeps the compiler honest
+      const st = this.matchmaker.status(t.profileId)
+      this.send(sock.ws, { type: ServerMsgType.QueueStatus, payload: { state: 'found', waitedSec: st?.waitedSec ?? 0 } })
+      this.send(sock.ws, {
+        type: ServerMsgType.MatchFound,
+        payload: {
+          matchId: proposal.matchId,
+          league: proposal.league,
+          players: proposal.tickets.map((x) => ({ name: x.name, mmr: x.mmr })),
+          confirmSec: proposal.confirmSec,
+        },
+      })
+    }
+    // The confirm window: when it lapses, everyone who has not confirmed leaves the search and
+    // the rest requeue with their wait kept. unref(): must not hold the event loop open.
+    pending.timer = setTimeout(() => {
+      pending.timer = null
+      // The match may have been seated or collapsed in the meantime (the timer is then cleared);
+      // the identity guard keeps this honest even if that ever changes.
+      if (this.pendingMatches.get(proposal.tickets[0].profileId) !== pending) return
+      const dropped = new Set(
+        proposal.tickets.filter((t) => !pending.confirmed.has(t.profileId)).map((t) => t.profileId),
+      )
+      this.collapseMatch(pending, dropped)
+    }, this.matchConfirmMs)
+    pending.timer.unref?.()
+  }
+
+  /**
+   * Block F (§4): enter the matchmaking queue. Only clients with a profileId queue (owner
+   * decision): the matchmaker reads MMR/RD from the profile store, never from the wire. A player
+   * already in a room is refused; a profile already queued with a live socket is refused too,
+   * while a reconnect (half-open socket the server has not noticed yet) re-points the seat and
+   * keeps the wait.
+   */
+  private queueJoin(
+    ws: ClientSocket,
+    payload: { league?: string; targeting?: string; profileId?: string; name?: string; client?: ClientInfoPayload } | undefined,
+  ): void {
+    if (!this.matchmaker) {
+      this.sendError(ws, MpErrorCode.BadRequest, 'Matchmaking is not available')
+      return
+    }
+    if (this.findPlayer(ws)) {
+      this.sendError(ws, MpErrorCode.BadPhase, 'Leave the current room first')
+      return
+    }
+    const profileId = sanitizeProfileId(payload?.profileId)
+    if (!profileId) {
+      this.sendError(ws, MpErrorCode.BadRequest, 'profileId is required to join the queue')
+      return
+    }
+    const existing = this.matchmaker.find(profileId)
+    if (existing) {
+      const prev = this.queueSockets.get(profileId)
+      if (prev && prev.ws.readyState === WS_OPEN) {
+        this.sendError(ws, MpErrorCode.BadPhase, 'You are already in the queue')
+        return
+      }
+      // Reconnect with the same profile: the ticket (and its joined_at) survived, the socket is
+      // new — re-point it and answer with the wait so far.
+      this.queueSockets.set(profileId, { ws, client: this.clientStamp(payload?.client) })
+      const st = this.matchmaker.status(profileId)
+      this.send(ws, { type: ServerMsgType.QueueStatus, payload: { state: 'queued', waitedSec: st?.waitedSec ?? 0 } })
+      return
+    }
+    const result = this.matchmaker.join({
+      profileId,
+      name: payload?.name,
+      league: payload?.league,
+      targeting: payload?.targeting,
+    })
+    if (!result.ok) {
+      const message =
+        result.error === 'already_queued' ? 'You are already in the queue'
+        : result.error === 'invalid_league' ? 'Unknown league (heads_up | shortlist | bo4)'
+        : result.error === 'invalid_targeting' ? 'Unknown targeting mode (top | all | random)'
+        : 'profileId is required to join the queue'
+      this.sendError(ws, MpErrorCode.BadRequest, message)
+      return
+    }
+    this.queueSockets.set(profileId, { ws, client: this.clientStamp(payload?.client) })
+    this.send(ws, { type: ServerMsgType.QueueStatus, payload: { state: 'queued', waitedSec: 0 } })
+  }
+
+  /** Block F: cancel the search. Leaving while a match is pending collapses it (like a decline). */
+  private queueLeave(ws: ClientSocket): void {
+    if (!this.matchmaker) return
+    const profileId = this.queuedProfileOf(ws)
+    if (!profileId) {
+      this.sendError(ws, MpErrorCode.NotInRoom, 'Not in the matchmaking queue')
+      return
+    }
+    const pending = this.pendingMatches.get(profileId)
+    if (pending) {
+      this.collapseMatch(pending, new Set([profileId]))
+      return
+    }
+    this.queueSockets.delete(profileId)
+    this.matchmaker.leave(profileId)
+  }
+
+  /**
+   * Block F (§4.2): confirm the proposed match. When every participant has confirmed, the server
+   * seats everyone into a fresh room (auto-ready) and the match starts. A repeated confirm is a
+   * no-op (idempotent), so a double-click cannot corrupt the roster.
+   */
+  private queueConfirm(ws: ClientSocket): void {
+    if (!this.matchmaker) {
+      this.sendError(ws, MpErrorCode.BadRequest, 'Matchmaking is not available')
+      return
+    }
+    const profileId = this.queuedProfileOf(ws)
+    if (!profileId) {
+      this.sendError(ws, MpErrorCode.NotInRoom, 'Not in the matchmaking queue')
+      return
+    }
+    const pending = this.pendingMatches.get(profileId)
+    if (!pending) {
+      this.sendError(ws, MpErrorCode.BadPhase, 'No match to confirm')
+      return
+    }
+    pending.confirmed.add(profileId)
+    if (pending.confirmed.size < pending.proposal.tickets.length) return
+    this.seatMatchedRoom(pending)
+  }
+
+  /** Block F (§4.2): decline — the decliner leaves the search, the rest requeue with their wait kept. */
+  private queueDecline(ws: ClientSocket): void {
+    if (!this.matchmaker) return
+    const profileId = this.queuedProfileOf(ws)
+    if (!profileId) {
+      this.sendError(ws, MpErrorCode.NotInRoom, 'Not in the matchmaking queue')
+      return
+    }
+    const pending = this.pendingMatches.get(profileId)
+    if (!pending) {
+      this.sendError(ws, MpErrorCode.BadPhase, 'No match to decline')
+      return
+    }
+    this.collapseMatch(pending, new Set([profileId]))
+  }
+
+  /**
+   * Block F: leave the queue without a message — the socket is doing something else (creating,
+   * joining or spectating a room). A player sitting in a pending match collapses it for the
+   * others (they requeue; this socket stops being part of the search).
+   */
+  private dropFromQueue(ws: ClientSocket): void {
+    const profileId = this.queuedProfileOf(ws)
+    if (!profileId) return
+    const pending = this.pendingMatches.get(profileId)
+    if (pending) {
+      this.collapseMatch(pending, new Set([profileId]))
+      return
+    }
+    this.queueSockets.delete(profileId)
+    this.matchmaker?.leave(profileId)
+  }
+
+  /**
+   * Block F: a formed match fell through — one participant declined, timed out, dropped, or
+   * walked into a room. The dropped profile(s) leave the search; everyone else is back in the
+   * queue with `joined_at` kept (a failed match must not restart their wait). The dropped side
+   * gets no message: the decliner knows, the timed-out client's countdown expired, the dropped
+   * socket is gone.
+   */
+  private collapseMatch(pending: PendingMatch, dropped: Set<string>): void {
+    if (pending.timer) {
+      clearTimeout(pending.timer)
+      pending.timer = null
+    }
+    for (const t of pending.proposal.tickets) this.pendingMatches.delete(t.profileId)
+    for (const t of pending.proposal.tickets) {
+      if (dropped.has(t.profileId)) {
+        this.matchmaker?.leave(t.profileId)
+        this.queueSockets.delete(t.profileId)
+        continue
+      }
+      this.matchmaker?.requeue(t)
+      const sock = this.queueSockets.get(t.profileId)
+      if (sock) {
+        const st = this.matchmaker?.status(t.profileId)
+        this.send(sock.ws, { type: ServerMsgType.QueueStatus, payload: { state: 'queued', waitedSec: st?.waitedSec ?? 0 } })
+      }
+    }
+  }
+
+  /**
+   * Block F (§4.2 → owner decision 2): everyone confirmed — seat the tickets into a fresh room
+   * (the league comes from the queue), auto-ready every seat and start. Seat order is the
+   * proposal's FIFO order: the first seated is the host, and its targeting preference becomes the
+   * room's (§4.3). The players then live the ordinary room flow — RoomCreated → game_start — and
+   * block E5 rates the match automatically at match over (the seats carry profileIds).
+   */
+  private seatMatchedRoom(pending: PendingMatch): void {
+    if (pending.timer) {
+      clearTimeout(pending.timer)
+      pending.timer = null
+    }
+    const { proposal } = pending
+    const league = proposal.league
+    // Targeting: the first seated player's preference (owner decision); heads-up forces `top`
+    // exactly like createRoom (GDD §1.3). Per-league defaults mirror createRoom (bo4 also 1v1).
+    const targeting: TargetingMode =
+      league === 'heads_up' ? 'top' : proposal.tickets[0].targeting ?? 'top'
+    const defaultMax = league === 'shortlist' || league === 'bo4' ? 4 : MP_CONFIG.defaultMaxPlayers
+    const code = this.generateCode()
+    const room: Room = {
+      code, phase: 'lobby', maxPlayers: defaultMax, players: [], chat: [], createdAt: this.now(),
+      name: `Комната ${code}`,
+      league,
+      targeting,
+      password: null,
+      eliminated: new Set(),
+      forceStartArmed: false,
+      readyCheckTimer: null,
+      round: 0,
+      seriesWins: new Map(),
+      seriesLines: new Map(),
+      betweenRounds: false,
+      breakTimer: null,
+      spectators: new Set(),
+      matchStartAt: null,
+      matchLimitSec: null,
+      seriesStartAt: null,
+    }
+    for (const t of proposal.tickets) {
+      const sock = this.queueSockets.get(t.profileId)
+      if (!sock) continue // unreachable: a missing socket collapses the match earlier
+      const slot = this.addPlayer(room, sock.ws, t.name, room.players.length === 0, sock.client, t.profileId)
+      slot.ready = true // owner decision 2: auto-ready — the match starts right away
+      this.send(sock.ws, {
+        type: ServerMsgType.RoomCreated,
+        payload: { room: this.snapshot(room), token: slot.token, playerId: slot.id },
+      })
+      this.queueSockets.delete(t.profileId)
+    }
+    // The room joins the registry before the first broadcast: snapshots, match_over and the
+    // lobby list all key on it (createRoom does the same, just earlier in its flow).
+    this.rooms.set(code, room)
+    for (const t of proposal.tickets) this.pendingMatches.delete(t.profileId)
+    this.matchLog.event(code, 'mm_seated', undefined, {
+      matchId: proposal.matchId,
+      league,
+      players: proposal.tickets.map((t) => ({ profileId: t.profileId, name: t.name, mmr: t.mmr })),
+    })
+    this.broadcastSnapshot(room)
+    this.maybeStart(room) // everyone is ready and connected → the match starts
+  }
+
+  /**
+   * Block F: a socket that drops while matchmaking leaves the queue; if it sat in a pending
+   * match, the match collapses (the others requeue with their wait kept). Queued sockets hold no
+   * seat, so the room grace/forfeit path in `onSocketClosed` never sees them — and a queued
+   * socket has no rejoin grace at all (owner decision: disconnect from the queue = removal).
+   */
+  private onQueueSocketClosed(ws: ClientSocket): void {
+    let profileId: string | null = null
+    for (const [pid, entry] of this.queueSockets) {
+      if (entry.ws === ws) {
+        profileId = pid
+        break
+      }
+    }
+    if (!profileId) return
+    const pending = this.pendingMatches.get(profileId)
+    if (pending) {
+      this.collapseMatch(pending, new Set([profileId]))
+      return
+    }
+    this.queueSockets.delete(profileId)
+    this.matchmaker?.leave(profileId)
+  }
+
+  /** Block F: the profileId a queue socket earned, or null (the queue is small — a scan is fine). */
+  private queuedProfileOf(ws: ClientSocket): string | null {
+    for (const [profileId, entry] of this.queueSockets) {
+      if (entry.ws === ws) return profileId
+    }
+    return null
+  }
+
   // ====== disconnect / grace ======
 
   private onSocketClosed(ws: ClientSocket): void {
@@ -1555,6 +1918,10 @@ export class RoomServer {
       }
       return
     }
+    // Block F: a socket that drops while matchmaking leaves the queue; if it sat in a pending
+    // match, the match collapses (the others requeue with their wait kept). Queued sockets hold
+    // no seat, so the room path below never sees them.
+    if (this.matchmaker) this.onQueueSocketClosed(ws)
     const ctx = this.socketToPlayer.get(ws)
     if (!ctx) return
     this.socketToPlayer.delete(ws)
