@@ -52,6 +52,8 @@ export interface PlayerProfileRecord {
   totalAttacksSent: number
   /** Block G: lifetime attack rows neutralised (counteract + perfect-clear immunity). */
   totalAttacksNullified: number
+  /** Block H (§1/§6): the best (highest) certified Match Score across rated matches. */
+  bestScore: number
   /** ISO timestamp of the last rated match, or null before the first. */
   lastMatchAt: string | null
 }
@@ -75,6 +77,7 @@ function loadProfiles(dbPath: string): Record<string, PlayerProfileRecord> {
         if (typeof rec?.perfectClears !== 'number') rec.perfectClears = 0
         if (typeof rec?.totalAttacksSent !== 'number') rec.totalAttacksSent = 0
         if (typeof rec?.totalAttacksNullified !== 'number') rec.totalAttacksNullified = 0
+        if (typeof rec?.bestScore !== 'number') rec.bestScore = 0
       }
     }
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
@@ -110,6 +113,8 @@ export interface MatchParticipantInput {
   attacksSent?: number
   /** Block G: attack rows neutralised (counteract + PC immunity). */
   attacksNullified?: number
+  /** Block H: the certified Match Score of the match (or series) — feeds best_score. */
+  score?: number
 }
 
 /** Block G: per-seat match stats the room server hands to the rating (server-side, not protocol). */
@@ -172,6 +177,7 @@ export class ProfileService {
         perfectClears: 0,
         totalAttacksSent: 0,
         totalAttacksNullified: 0,
+        bestScore: 0,
         lastMatchAt: null,
       }
       this.profiles[profileId] = prof
@@ -252,6 +258,10 @@ export class ProfileService {
       prof.perfectClears += perfectClears
       prof.totalAttacksSent += Math.max(0, Math.floor(p.attacksSent ?? 0))
       prof.totalAttacksNullified += Math.max(0, Math.floor(p.attacksNullified ?? 0))
+      // Block H (§1/§6): best_score keeps the highest certified score ever posted (garbage-safe:
+      // negative/NaN/missing floor to zero and never lower the stored best).
+      const rawScore = p.score ?? 0
+      prof.bestScore = Math.max(prof.bestScore, Number.isFinite(rawScore) ? Math.max(0, Math.floor(rawScore)) : 0)
       prof.lastMatchAt = new Date(now).toISOString()
 
       updates.push({

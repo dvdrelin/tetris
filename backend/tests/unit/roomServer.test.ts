@@ -1363,6 +1363,22 @@ describe('block H: match score on the verdict', () => {
     }
   })
 
+  test('the certified score lands in the profile as best_score', () => {
+    const { server, profiles, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'shortlist', 2) // A, B
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender })
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      const byId = new Map(over.payload.results.map((r: any) => [r.playerId, r]))
+      expect(byId.get(ids[0]).score).toBe(50)
+      // The same number rides into the profile store — the best_score source (H3).
+      expect(profiles.getProfile('pid-0000')?.bestScore).toBe(50)
+      expect(profiles.getProfile('pid-0001')?.bestScore).toBe(0)
+    } finally {
+      cleanup()
+    }
+  })
+
   test('a reload elimination is not a top-out — no ElimBonus even with staged attribution', () => {
     const { server, cleanup } = ratingServer()
     try {

@@ -40,6 +40,8 @@ export interface MyProfileView {
   perfectClears: number
   totalAttacksSent: number
   totalAttacksNullified: number
+  /** Block H: the best certified Match Score ever posted (UI in block I1). */
+  bestScore: number
   lastMatchAt: string | null
 }
 

@@ -99,7 +99,7 @@
 - Тест проводки ElimBonus использует private-касты (`(server as any).matchStates`, `lastAttackerByVictim`) — первый такой прецедент в roomServer.test; сам механизм атрибуции покрыт в H1 (matchState.test).
 - heads_up forfeit: брошенное место не вызывается через `eliminateSeat` (другая ветка finalizeDisconnect) — хвост survival получает в matchOver как «не выбывшее»; скор 0 при обратном отсчёте — корректно.
 
-### H3 — `best_score` в профиле — ~50 строк + ~6 тестов
+### H3 — `best_score` в профиле — ~50 строк + ~6 тестов ✅ (2026-12-05)
 
 - `profileService.ts`: `PlayerProfileRecord` += `bestScore: number` (init 0 в `ensureProfile`,
   нормализация старых записей в `loadProfiles` — как счётчики G3);
@@ -112,6 +112,11 @@
   как есть), миграция старой записи → 0, мусор (отрицательный/NaN) → floor 0;
   `roomServer.test.ts` — скор доезжает до профиля после матча.
 - Гейты: backend jest, frontend jest, `tsc`, `vue-tsc`, `npm.cmd run build`.
+
+**Решения по ходу H3 (для ревью):**
+- Скор едет в `rateMatch` **через `results`** (`score: r.score` в participants) — `ParticipantMatchStats` не трогали (поле `score` там не нужно: берётся прямо из результата).
+- Garbage-защита best_score строже, чем у счётчиков G3: `Number.isFinite(rawScore) ? max(0, floor) : 0`. У G3-счётчиков тот же `Math.max(0, Math.floor(NaN)) = NaN` — теоретическая дыра, но в production-пути числа сертифицированные (не NaN); не чинил вне объёма (можно отдельной мелкой задачей).
+- `GET /api/mp/profile` отдаёт `bestScore` автоматически (запись сериализуется целиком); `MyProfileView` += зеркало (UI — I1).
 
 ### H4 — доки + полный прогон — ~70 строк доков
 

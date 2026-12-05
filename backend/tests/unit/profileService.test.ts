@@ -148,6 +148,105 @@ describe('block G: profile counters and PC EXP', () => {
   })
 })
 
+// Block H (docs/PLAN_BLOCK_H.md): best_score — the highest certified Match Score ever posted.
+describe('block H: best_score accumulation', () => {
+  test('a fresh profile starts at zero best_score', () => {
+    const db = tempDb()
+    try {
+      const svc = new ProfileService({ dbPath: db.path })
+      svc.ensureProfile('pid-a', 'Alice')
+      expect(svc.getProfile('pid-a')!.bestScore).toBe(0)
+    } finally {
+      db.cleanup()
+    }
+  })
+
+  test('best_score keeps the highest score across matches (a lower one never lowers it)', () => {
+    const db = tempDb()
+    try {
+      const svc = new ProfileService({ dbPath: db.path })
+      const match = (scoreA: number, scoreB: number) => svc.applyMatchResults({
+        league: 'heads_up',
+        durationMs: 0,
+        participants: [
+          { playerId: 'p1', profileId: 'pid-a', name: 'Alice', placement: 1, lines: 0, score: scoreA },
+          { playerId: 'p2', profileId: 'pid-b', name: 'Bob', placement: 2, lines: 0, score: scoreB },
+        ],
+      })
+      match(120, 80)
+      expect(svc.getProfile('pid-a')!.bestScore).toBe(120)
+      expect(svc.getProfile('pid-b')!.bestScore).toBe(80)
+      match(60, 150) // Alice scores lower, Bob higher
+      expect(svc.getProfile('pid-a')!.bestScore).toBe(120) // stays
+      expect(svc.getProfile('pid-b')!.bestScore).toBe(150) // rises
+      match(200, 0)
+      expect(svc.getProfile('pid-a')!.bestScore).toBe(200)
+    } finally {
+      db.cleanup()
+    }
+  })
+
+  test('garbage scores (negative, NaN, missing) floor to zero and never lower the best', () => {
+    const db = tempDb()
+    try {
+      const svc = new ProfileService({ dbPath: db.path })
+      svc.applyMatchResults({
+        league: 'heads_up',
+        durationMs: 0,
+        participants: [
+          { playerId: 'p1', profileId: 'pid-a', name: 'Alice', placement: 1, lines: 0, score: -50 },
+          { playerId: 'p2', profileId: 'pid-b', name: 'Bob', placement: 2, lines: 0, score: Number.NaN },
+        ],
+      })
+      expect(svc.getProfile('pid-a')!.bestScore).toBe(0)
+      expect(svc.getProfile('pid-b')!.bestScore).toBe(0)
+      // A missing score (older caller / unrated path) behaves like zero.
+      svc.applyMatchResults({
+        league: 'heads_up',
+        durationMs: 0,
+        participants: [
+          { playerId: 'p1', profileId: 'pid-a', name: 'Alice', placement: 1, lines: 0 },
+        ],
+      })
+      expect(svc.getProfile('pid-a')!.bestScore).toBe(0)
+    } finally {
+      db.cleanup()
+    }
+  })
+
+  test('pre-block-H records normalise to zero best_score and keep accumulating it', () => {
+    const db = tempDb()
+    try {
+      // A record written before block H existed: block G fields present, no bestScore yet.
+      const old = {
+        'pid-legacy': {
+          profileId: 'pid-legacy', name: 'Old timer', mmr: 1100, rd: 100, sigma: 0.06,
+          peakMmr: 1100, exp: 500, level: 2, tier: tierForMmr(1100).id,
+          gamesPlayed: 5, wins: 2, totalLinesCleared: 40,
+          perfectClears: 3, totalAttacksSent: 10, totalAttacksNullified: 4,
+          lastMatchAt: null,
+        },
+      }
+      writeFileSync(db.path, JSON.stringify(old))
+      const svc = new ProfileService({ dbPath: db.path })
+      expect(svc.getProfile('pid-legacy')!.bestScore).toBe(0)
+      svc.applyMatchResults({
+        league: 'heads_up',
+        durationMs: 0,
+        participants: [
+          { playerId: 'p1', profileId: 'pid-legacy', name: 'Old timer', placement: 1, lines: 0, score: 90 },
+          { playerId: 'p2', profileId: 'pid-b', name: 'Bob', placement: 2, lines: 0 },
+        ],
+      })
+      expect(svc.getProfile('pid-legacy')!.bestScore).toBe(90)
+      const reloaded = new ProfileService({ dbPath: db.path })
+      expect(reloaded.getProfile('pid-legacy')!.bestScore).toBe(90)
+    } finally {
+      db.cleanup()
+    }
+  })
+})
+
 describe('block E5: applyMatchResults — heads-up (classic ELO, K=48)', () => {
   test('equal-MMR 1v1: winner +24, loser -24, rating conserved', () => {
     const { svc, db } = service()

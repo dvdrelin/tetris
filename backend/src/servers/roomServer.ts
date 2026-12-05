@@ -1502,6 +1502,8 @@ export class RoomServer {
       perfectClears: statsById?.get(r.playerId)?.perfectClears ?? 0,
       attacksSent: statsById?.get(r.playerId)?.attacksSent ?? 0,
       attacksNullified: statsById?.get(r.playerId)?.attacksNullified ?? 0,
+      // Block H: the certified score rides into the profile for best_score (PLAN_BLOCK_H H3).
+      score: r.score,
       playerId: r.playerId,
       profileId: profileById.get(r.playerId),
       name: r.name,
