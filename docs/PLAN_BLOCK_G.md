@@ -80,6 +80,16 @@
   элиминация не меняет счётчики.
 - Гейты: backend jest, `tsc --noEmit` (shared не трогает).
 
+  **Статус: ✅ 2026-12-05.** `SimPlayer` += `perfectClears`/`rowsSent`/`rowsNullified` (init 0);
+  инкременты: PC на perfect в `applyLock`; counteract + PC-иммунитет → `rowsNullified`;
+  фактически доставленные строки (all-ветка + `resolveDueAttacks`) → `rowsSent` (cancels по
+  cap/eliminated/no_targets не считаются). Аксессоры `certifiedPerfectClears`/
+  `certifiedAttacksSent`/`certifiedAttacksNullified` (null-семантика как у `certifiedLines`).
+  Тесты: `matchState.test.ts` +8 (backend **231** = 223+8, 17 suites; tsc 0).
+  **Решение по ходу (для ревью):** sent считается в момент постановки в очередь ('all') /
+  срабатывания (deferred) и НЕ откатывается при элиминации — счётчик отражает «строки,
+  доставленные на момент X»; cancel по 'eliminated' — не нульфикация (не действие игрока).
+
 ### G2 — Причина дисконнекта + штраф в рейтинг (backend) — ~120 строк + ~10 тестов
 - `Room` += `disconnectedSeats: Set<string>` (~93, рядом с `eliminated`); init в ДВУХ местах
   создания комнаты: `createRoom` (~384) и `seatMatchedRoom` (~1836, блок F).

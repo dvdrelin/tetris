@@ -99,6 +99,12 @@ interface SimPlayer {
   lastPerfectAt: number
   /** Certified clears observed by the server itself — feeds MatchResult.lines. */
   linesCleared: number
+  /** Block G (docs/PLAN_BLOCK_G.md): per-player counters certified by the replay. */
+  perfectClears: number
+  /** Garbage rows this player actually delivered to victims (cap-trimmed; cancelled ones excluded). */
+  rowsSent: number
+  /** Incoming garbage rows this player neutralised: counteract + perfect-clear immunity drops. */
+  rowsNullified: number
 }
 
 export class MatchState {
@@ -152,6 +158,9 @@ export class MatchState {
         appliedRows: 0,
         lastPerfectAt: Number.NEGATIVE_INFINITY,
         linesCleared: 0,
+        perfectClears: 0,
+        rowsSent: 0,
+        rowsNullified: 0,
       })
     }
   }
@@ -190,6 +199,7 @@ export class MatchState {
     sp.pending = sp.pending.filter((a) => {
       if (a.applyAt > now) return true
       if (now - sp.lastPerfectAt < MP_BALANCE.perfectClearImmunityMs) {
+        sp.rowsNullified += a.rows.length // block G: immunity drops count as the victim's nullification
         cancelled.push({ victimId: playerId, by: 'immunity', count: a.rows.length, rows: a.rows })
         return false // absorbed by the post-perfect-clear immunity
       }
@@ -268,6 +278,11 @@ export class MatchState {
       const rows = attack.rows.slice(0, n)
       victim.pending.push({ rows, applyAt: attack.applyAt })
       resolved.push({ attackerId: attack.attackerId, victimId, rows, applyAt: attack.applyAt })
+      // Block G: only rows that actually reached the victim count for the attacker (the cap-cut
+      // remainder below was never sent). The attacker sim always exists — elimination cancels
+      // pending attacks at fire time — the lookup is a defensive no-op guard.
+      const attacker = this.sims.get(attack.attackerId)
+      if (attacker) attacker.rowsSent += n
       if (n < attack.rows.length) {
         cancelled.push({ victimId, by: 'cap', count: attack.rows.length - n, rows: attack.rows.slice(n) })
       }
@@ -375,6 +390,22 @@ export class MatchState {
       grid.push(row)
     }
     return grid
+  }
+
+  /**
+   * Block G (docs/PLAN_BLOCK_G.md): certified per-player counters for the rating/profile
+   * pipeline. Same `null`-for-unknown-seat semantics as `certifiedLines`.
+   */
+  certifiedPerfectClears(playerId: string): number | null {
+    return this.sims.get(playerId)?.perfectClears ?? null
+  }
+
+  certifiedAttacksSent(playerId: string): number | null {
+    return this.sims.get(playerId)?.rowsSent ?? null
+  }
+
+  certifiedAttacksNullified(playerId: string): number | null {
+    return this.sims.get(playerId)?.rowsNullified ?? null
   }
 
   certifiedLines(playerId: string): number | null {
@@ -533,7 +564,10 @@ export class MatchState {
 
     sp.combo += 1
     const perfect = this.isBoardEmpty(sp)
-    if (perfect) sp.lastPerfectAt = this.now()
+    if (perfect) {
+      sp.lastPerfectAt = this.now()
+      sp.perfectClears += 1 // block G: certified PC count feeds the profile and the +10 EXP bonus
+    }
 
     // Counteract first: self-cleared lines eat the oldest incoming garbage (ratio 1.0).
     let credit = cleared * MP_BALANCE.counteractRatio
@@ -541,6 +575,7 @@ export class MatchState {
     while (credit > 0 && sp.pending.length > 0) {
       const [oldest, ...rest] = sp.pending
       sp.pending = rest
+      sp.rowsNullified += oldest.rows.length // block G: counteracted rows count for the defender
       cancelled.push({ victimId: playerId, by: 'counteract', count: oldest.rows.length, rows: oldest.rows })
       credit -= oldest.rows.length
     }
@@ -571,6 +606,7 @@ export class MatchState {
         victim.pending.push({ rows, applyAt })
         scheduled.push({ victimId, rows, applyAt })
         sentTo.push({ playerId: victimId, lines: n, applyAt })
+        sp.rowsSent += n // block G: only rows that actually landed count (cap-cut overflow is cancelled below)
         if (n < lines) cancelled.push({ victimId, by: 'cap', count: lines - n })
       }
     } else {
