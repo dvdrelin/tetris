@@ -2,7 +2,7 @@
 // applyMatchResults directly (a temp players.json) and check the approved behaviours: P5 FFA
 // S-value interpolation, the ELO-style delta per league, EXP/level/tier updates, unrated seats and
 // persistence. The pure formulas themselves live in rating.test.ts.
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'fs'
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { ProfileService, PlayerProfileRecord } from '../../src/services/profileService'
@@ -33,6 +33,115 @@ describe('block E5: ProfileService.ensureProfile', () => {
       expect(p.wins).toBe(0)
       expect(svc.getProfile('pid-a')?.name).toBe('Alice')
       expect(svc.getProfile('nobody')).toBeNull()
+    } finally {
+      db.cleanup()
+    }
+  })
+})
+
+// ===== Block G: lifetime counters and the PC EXP bonus (docs/PLAN_BLOCK_G.md) =====
+
+describe('block G: profile counters and PC EXP', () => {
+  function headsUp(svc: ProfileService, extras?: { perfectClears?: number; attacksSent?: number; attacksNullified?: number }) {
+    // One rated heads-up match: 'pid-a' wins, 'pid-b' loses.
+    return svc.applyMatchResults({
+      league: 'heads_up',
+      durationMs: 0,
+      participants: [
+        { playerId: 'p1', profileId: 'pid-a', name: 'Alice', placement: 1, lines: 5, ...extras },
+        { playerId: 'p2', profileId: 'pid-b', name: 'Bob', placement: 2, lines: 2 },
+      ],
+    })
+  }
+
+  test('a fresh profile carries the new counters at zero', () => {
+    const { svc, db } = service()
+    try {
+      const p = svc.ensureProfile('pid-a', 'Alice')
+      expect(p.perfectClears).toBe(0)
+      expect(p.totalAttacksSent).toBe(0)
+      expect(p.totalAttacksNullified).toBe(0)
+    } finally {
+      db.cleanup()
+    }
+  })
+
+  test('PCs ride the EXP bonus (+10 each) and accumulate across matches', () => {
+    const { svc, db } = service()
+    try {
+      svc.ensureProfile('pid-a', 'Alice')
+      svc.ensureProfile('pid-b', 'Bob')
+      const first = headsUp(svc, { perfectClears: 2, attacksSent: 7, attacksNullified: 3 })
+      // Placement EXP 100 + 2 PCs × 10 = 120 (duration 0ms → no bonus).
+      expect(first.find((u) => u.profileId === 'pid-a')!.expGained).toBe(120)
+      let pa = svc.getProfile('pid-a')!
+      expect(pa.perfectClears).toBe(2)
+      expect(pa.totalAttacksSent).toBe(7)
+      expect(pa.totalAttacksNullified).toBe(3)
+      // A second match stacks on top of the first; absent stats default to zero, never reset.
+      headsUp(svc, { perfectClears: 1 })
+      pa = svc.getProfile('pid-a')!
+      expect(pa.perfectClears).toBe(3)
+      expect(pa.totalAttacksSent).toBe(7)
+      expect(pa.exp).toBe(120 + 100 + 10)
+    } finally {
+      db.cleanup()
+    }
+  })
+
+  test('garbage stats are floored, never subtract from the lifetime totals', () => {
+    const { svc, db } = service()
+    try {
+      svc.ensureProfile('pid-a', 'Alice')
+      svc.ensureProfile('pid-b', 'Bob')
+      svc.applyMatchResults({
+        league: 'heads_up',
+        durationMs: 0,
+        participants: [
+          { playerId: 'p1', profileId: 'pid-a', name: 'Alice', placement: 1, lines: 0, perfectClears: -5, attacksSent: -2, attacksNullified: -1 },
+          { playerId: 'p2', profileId: 'pid-b', name: 'Bob', placement: 2, lines: 0 },
+        ],
+      })
+      const pa = svc.getProfile('pid-a')!
+      expect(pa.perfectClears).toBe(0)
+      expect(pa.totalAttacksSent).toBe(0)
+      expect(pa.totalAttacksNullified).toBe(0)
+    } finally {
+      db.cleanup()
+    }
+  })
+
+  test('old saves (pre-block-G records) normalise to zero counters and keep accumulating', () => {
+    const db = tempDb()
+    try {
+      // A record written before block G existed: no counter fields at all.
+      const old = {
+        'pid-legacy': {
+          profileId: 'pid-legacy', name: 'Old timer', mmr: 1100, rd: 100, sigma: 0.06,
+          peakMmr: 1100, exp: 500, level: 2, tier: tierForMmr(1100).id,
+          gamesPlayed: 5, wins: 2, totalLinesCleared: 40, lastMatchAt: null,
+        },
+      }
+      writeFileSync(db.path, JSON.stringify(old))
+      const svc = new ProfileService({ dbPath: db.path })
+      const legacy = svc.getProfile('pid-legacy')!
+      expect(legacy.perfectClears).toBe(0)
+      expect(legacy.totalAttacksSent).toBe(0)
+      expect(legacy.totalAttacksNullified).toBe(0)
+      // The accumulation continues from zero and persists correctly across a reload.
+      svc.ensureProfile('pid-a', 'Alice')
+      svc.applyMatchResults({
+        league: 'heads_up',
+        durationMs: 0,
+        participants: [
+          { playerId: 'p1', profileId: 'pid-legacy', name: 'Old timer', placement: 2, lines: 0, perfectClears: 1 },
+          { playerId: 'p2', profileId: 'pid-a', name: 'Alice', placement: 1, lines: 0 },
+        ],
+      })
+      expect(svc.getProfile('pid-legacy')!.perfectClears).toBe(1)
+      const reloaded = new ProfileService({ dbPath: db.path })
+      expect(reloaded.getProfile('pid-legacy')!.perfectClears).toBe(1)
+      expect(reloaded.getProfile('pid-legacy')!.totalAttacksSent).toBe(0)
     } finally {
       db.cleanup()
     }

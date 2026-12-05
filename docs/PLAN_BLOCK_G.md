@@ -160,6 +160,27 @@
   Results с реальными счётчиками MatchState (pc>0 в CONTROLLED сценарии).
 - Гейты: backend jest, frontend jest, `tsc`, `vue-tsc`, `npm.cmd run build`.
 
+  **Статус: ✅ 2026-12-05.** shared: `EXP_PER_PERFECT_CLEAR = 10` (рядом с `durationBonus`).
+  profileService: `PlayerProfileRecord` += `perfectClears`/`totalAttacksSent`/
+  `totalAttacksNullified` (+ нормализация старых записей в `loadProfiles`, init в
+  `ensureProfile`); `MatchParticipantInput` += `perfectClears?`/`attacksSent?`/`attacksNullified?`;
+  новый тип `ParticipantMatchStats`; `applyMatchResults`: накопление (floor ≥ 0) и EXP
+  `+ 10×PC` поверх placement+duration. roomServer: `Room.seriesStats` (Map, чистка на старте
+  серии и рематче); `endRound` копит по-раундные счётчики из MatchState в серию; `matchOver`
+  строит `statsById` из живого MatchState (single-round), `endSeries` — из `seriesStats`;
+  `rateMatch(..., statsById?)` отдаёт статистику в participants (не через `MatchResult` —
+  протокол не тронут, решение №6; match_log не менялся). Фронт: `MyProfileView` += 3 поля
+  (зеркало, без UI — решение №7); GET /api/mp/profile отдаёт новые поля автоматически.
+  Тесты: +6 (backend **244** = 238+6; frontend 310, vue-tsc 0, build ✓): rating — константа 10;
+  profileService — новые поля при создании, PC→EXP (+10 каждое) и накопление по матчам,
+  flooring мусора, миграция старой записи (поля → 0, накопление продолжает с нуля);
+  roomServer — проводка matchOver→stats→профиль (нули без клиров) и bo4-проводка серии.
+  **Решение по ходу (для ревью):** интеграционный тест с ненулевыми счётчиками требует
+  полного replay-харнеса (greedy-движок с тем же seed, как в mpMatchIntegration) — вне объёма
+  блока G; сами счётчики покрыты юнит-тестами G1, накопление/EXP — юнит-тестами profileService,
+  проводка — roomServer-тестом с нулями. Unrated-seat не копит — покрыто существующим E5
+  тестом (profileId отсутствует → в applyMatchResults не попадает).
+
 ### G4 — Доки (+ полный прогон гейтов) — ~100 строк доков
 - `design.game/05_RATING_ELO_SYSTEM.md` §8: штраф/PC-бонус/поля профиля → «реализовано
   (блок G)»; в «осознанно отложено» остаются Match Score (§1) и `best_score` (ссылка на G,

@@ -24,6 +24,7 @@ import {
   evolveRd,
   expForPlacement,
   durationBonus,
+  EXP_PER_PERFECT_CLEAR,
   levelFromExp,
   tierForMmr,
 } from '@neon-tetris/shared'
@@ -45,6 +46,12 @@ export interface PlayerProfileRecord {
   gamesPlayed: number
   wins: number
   totalLinesCleared: number
+  /** Block G (doc §2.1): lifetime perfect clears — the PC EXP bonus source. */
+  perfectClears: number
+  /** Block G: lifetime attack rows actually delivered (cap-trimmed; PLAN_BLOCK_G decision 5). */
+  totalAttacksSent: number
+  /** Block G: lifetime attack rows neutralised (counteract + perfect-clear immunity). */
+  totalAttacksNullified: number
   /** ISO timestamp of the last rated match, or null before the first. */
   lastMatchAt: string | null
 }
@@ -61,6 +68,15 @@ function loadProfiles(dbPath: string): Record<string, PlayerProfileRecord> {
   if (!existsSync(dbPath)) return {} // a fresh install simply has no profiles yet
   try {
     const parsed = JSON.parse(readFileSync(dbPath, 'utf-8'))
+    // Block G: records written before the counter fields existed simply lack them — normalise
+    // old saves to zero instead of poisoning the accumulation with undefined.
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const rec of Object.values(parsed) as PlayerProfileRecord[]) {
+        if (typeof rec?.perfectClears !== 'number') rec.perfectClears = 0
+        if (typeof rec?.totalAttacksSent !== 'number') rec.totalAttacksSent = 0
+        if (typeof rec?.totalAttacksNullified !== 'number') rec.totalAttacksNullified = 0
+      }
+    }
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
   } catch (err) {
     console.warn('ProfileService: failed to load players.json:', err)
@@ -88,6 +104,19 @@ export interface MatchParticipantInput {
   lines: number
   /** P5: a disconnect/AFK halves the honest S-value (floored at -0.2). */
   disconnected?: boolean
+  /** Block G: perfect clears in the match (or series) — +10 EXP each (doc §2.1). */
+  perfectClears?: number
+  /** Block G: attack rows delivered (cap-trimmed). */
+  attacksSent?: number
+  /** Block G: attack rows neutralised (counteract + PC immunity). */
+  attacksNullified?: number
+}
+
+/** Block G: per-seat match stats the room server hands to the rating (server-side, not protocol). */
+export interface ParticipantMatchStats {
+  perfectClears: number
+  attacksSent: number
+  attacksNullified: number
 }
 
 export interface ApplyMatchOptions {
@@ -140,6 +169,9 @@ export class ProfileService {
         gamesPlayed: 0,
         wins: 0,
         totalLinesCleared: 0,
+        perfectClears: 0,
+        totalAttacksSent: 0,
+        totalAttacksNullified: 0,
         lastMatchAt: null,
       }
       this.profiles[profileId] = prof
@@ -197,7 +229,10 @@ export class ProfileService {
         : 0
       const newRd = evolveRd(prof.rd, prof.sigma, daysSince)
 
-      const expGained = expForPlacement(p.placement) + durationBonus(durationMs)
+      // Block G: the PC bonus rides on top of placement + duration EXP (doc §2.1).
+      const perfectClears = Math.max(0, Math.floor(p.perfectClears ?? 0))
+      const expGained =
+        expForPlacement(p.placement) + durationBonus(durationMs) + EXP_PER_PERFECT_CLEAR * perfectClears
       const newExp = prof.exp + expGained
       const progress = levelFromExp(newExp)
       const tier = tierForMmr(newMmr)
@@ -213,6 +248,10 @@ export class ProfileService {
       prof.gamesPlayed += 1
       if (p.placement === 1) prof.wins += 1
       prof.totalLinesCleared += Math.max(0, p.lines)
+      // Block G: lifetime counters (server-side stats; exposed via GET /api/mp/profile).
+      prof.perfectClears += perfectClears
+      prof.totalAttacksSent += Math.max(0, Math.floor(p.attacksSent ?? 0))
+      prof.totalAttacksNullified += Math.max(0, Math.floor(p.attacksNullified ?? 0))
       prof.lastMatchAt = new Date(now).toISOString()
 
       updates.push({

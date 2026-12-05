@@ -1115,6 +1115,9 @@ describe('block G: disconnect penalty in the rating', () => {
       const c = over.payload.results.find((r: any) => r.playerId === ids[2])
       expect(c.rating.mmrDelta).toBeCloseTo(-8, 5)
       expect(profiles.getProfile('pid-0002')?.gamesPlayed).toBe(1) // rated once, at the series verdict
+      // The series-stats plumbing (endRound accumulation → endSeries → rateMatch) runs clean too.
+      expect(profiles.getProfile('pid-0002')?.perfectClears).toBe(0)
+      expect(profiles.getProfile('pid-0002')?.totalAttacksSent).toBe(0)
     } finally {
       jest.useRealTimers()
       cleanup()
@@ -1166,6 +1169,27 @@ describe('block G: disconnect penalty in the rating', () => {
       expect(c2.rating.mmrDelta).toBeGreaterThan(penalised)
     } finally {
       jest.useRealTimers()
+      cleanup()
+    }
+  })
+
+  test('profile stats plumbing: a clean match leaves the new counters at zero, rating intact', () => {
+    const { server, profiles, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'heads_up', 2)
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender })
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.results.find((r: any) => r.playerId === ids[0]).rating.mmrDelta).toBeCloseTo(24, 5)
+      // The stats wiring (matchOver → statsById → participants → applyMatchResults) runs clean:
+      // the record carries the new fields, zero when nothing was cleared (the counters themselves
+      // are covered by the matchState unit tests; a full replay harness is out of block-G scope).
+      for (const pid of ['pid-0000', 'pid-0001']) {
+        const rec = profiles.getProfile(pid)
+        expect(rec?.perfectClears).toBe(0)
+        expect(rec?.totalAttacksSent).toBe(0)
+        expect(rec?.totalAttacksNullified).toBe(0)
+      }
+    } finally {
       cleanup()
     }
   })

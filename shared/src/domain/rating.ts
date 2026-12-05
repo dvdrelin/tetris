@@ -151,6 +151,9 @@ export function expForPlacement(placement: number): number {
 }
 
 /** Duration bonus: +5 when the match ran longer than 2 minutes (doc §2.1). */
+/** Block G (doc §2.1): +10 EXP per perfect clear — the skill bonus on top of placement EXP. */
+export const EXP_PER_PERFECT_CLEAR = 10
+
 export function durationBonus(durationMs: number): number {
   return durationMs > 120_000 ? 5 : 0
 }
