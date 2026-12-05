@@ -31,7 +31,7 @@ import { MP_BALANCE } from '../config/mpBalance'
 import { BOOT_ID, RUNTIME_VERSION } from '../config/runtime'
 import { MatchState } from '../services/matchState'
 import { MatchLogStore } from '../services/matchLog'
-import { ProfileService } from '../services/profileService'
+import { ProfileService, ParticipantMatchStats } from '../services/profileService'
 import { Matchmaker, MatchProposal } from '../services/matchmaker'
 
 /** Minimal surface of a `ws` WebSocket used by the room logic (readyState 1 = OPEN). */
@@ -91,6 +91,15 @@ interface Room {
   password: string | null
   /** Block E (shortlist/bo4): seats that are out of the running match (cleared on (re)start). */
   eliminated: Set<string>
+  /**
+   * Block G: seats that lost their connection while the match (or series) was running — grace
+   * -expired 'disconnect' and 'reload' eliminations, plus heads-up drops. Rated seats carry the
+   * P5 early-exit penalty (S×0.5, floored at -0.2). Cleared at match/series start and on rematch;
+   * bo4 marks span the whole series (owner decision 3, docs/PLAN_BLOCK_G.md).
+   */
+  disconnectedSeats: Set<string>
+  /** Block G: per-seat bo4 series totals (PC / sent / nullified) — the series is rated once. */
+  seriesStats: Map<string, ParticipantMatchStats>
   /** Block E (GDD §3.3): the room is full and the ready-check window has lapsed — host may force. */
   forceStartArmed: boolean
   /** Block E: timer that arms `forceStartArmed`; cleared whenever the room stops being "full+stuck". */
@@ -382,6 +391,8 @@ export class RoomServer {
       targeting,
       password: payload?.password ? String(payload.password) : null,
       eliminated: new Set(),
+      disconnectedSeats: new Set(),
+      seriesStats: new Map(),
       forceStartArmed: false,
       readyCheckTimer: null,
       round: 0,
@@ -1013,11 +1024,15 @@ export class RoomServer {
     if (room.league === 'bo4') {
       room.round = 0
       room.seriesWins.clear()
+      room.seriesStats.clear() // block G: the series counters start fresh with the series
       room.seriesLines.clear()
       room.betweenRounds = false
       // Block E5: the series clock starts here (round 1); endSeries measures the EXP duration bonus
       // across the whole series, not just its last round.
       room.seriesStartAt = this.now()
+      // Block G: a new series starts clean — stale disconnect marks from a previous series must
+      // not penalise this one. (Rounds do NOT clear this: a bo4 mark spans the whole series.)
+      room.disconnectedSeats.clear()
       return this.startRound(room)
     }
 
@@ -1025,6 +1040,7 @@ export class RoomServer {
     const startTime = this.now() + MP_CONFIG.startDelayMs
     room.phase = 'playing'
     room.eliminated.clear() // a rematch is a clean slate: nobody is out before the first line clears
+    room.disconnectedSeats.clear() // block G: the new match starts without stale penalty marks
     this.clearReadyCheck(room) // the force-start window belongs to the lobby, not to the match
     this.matchStates.set(room.code, new MatchState(
       room.players.map((p) => p.id), seed, this.now, undefined, true, room.targeting,
@@ -1179,6 +1195,13 @@ export class RoomServer {
     for (const p of room.players) {
       const lines = state?.certifiedLines(p.id) ?? p.reportedLines
       room.seriesLines.set(p.id, (room.seriesLines.get(p.id) ?? 0) + lines)
+      // Block G: this round's PC / attack counters roll up into the series totals — the bo4
+      // series is rated once at its verdict, from these accumulated numbers.
+      const agg = room.seriesStats.get(p.id) ?? { perfectClears: 0, attacksSent: 0, attacksNullified: 0 }
+      agg.perfectClears += state?.certifiedPerfectClears(p.id) ?? 0
+      agg.attacksSent += state?.certifiedAttacksSent(p.id) ?? 0
+      agg.attacksNullified += state?.certifiedAttacksNullified(p.id) ?? 0
+      room.seriesStats.set(p.id, agg)
     }
     const wins = this.seriesWinsMap(room)
     const lines = this.seriesLinesMap(room)
@@ -1236,7 +1259,12 @@ export class RoomServer {
     // Block E5: the bo4 series is rated as a whole (approved): one K=24 update per series, placement
     // = series standing, EXP once. Duration spans every round and break (seriesStartAt → now).
     const seriesDurationMs = room.seriesStartAt !== null ? this.now() - room.seriesStartAt : 0
-    this.rateMatch(room, results, seriesDurationMs)
+    // Block G: the series counters accumulated in endRound (the MatchState is already gone).
+    const statsById = new Map<string, ParticipantMatchStats>()
+    for (const p of room.players) {
+      statsById.set(p.id, room.seriesStats.get(p.id) ?? { perfectClears: 0, attacksSent: 0, attacksNullified: 0 })
+    }
+    this.rateMatch(room, results, seriesDurationMs, statsById)
     this.matchLog.event(room.code, 'series_over', winner?.id, {
       rounds: room.round,
       winnerId: winner?.id ?? null,
@@ -1416,10 +1444,17 @@ export class RoomServer {
    * store wired (unit tests, rating disabled) the results pass through untouched. Called *before*
    * the match log so the JSONL carries the rating history too.
    */
-  private rateMatch(room: Room, results: MatchResult[], durationMs: number): void {
+  private rateMatch(room: Room, results: MatchResult[], durationMs: number, statsById?: Map<string, ParticipantMatchStats>): void {
     if (!this.profileService || results.length === 0) return
     const profileById = new Map(room.players.map((p) => [p.id, p.profileId]))
     const participants = results.map((r) => ({
+      // Block G: seats that lost their connection carry the P5 early-exit penalty (S×0.5, floor
+      // -0.2) — owner decision 1 in docs/PLAN_BLOCK_G.md; the flag is set on 'disconnect'/'reload'.
+      disconnected: room.disconnectedSeats.has(r.playerId),
+      // Block G: server-side stats (not protocol — owner decision 6); absent → zero.
+      perfectClears: statsById?.get(r.playerId)?.perfectClears ?? 0,
+      attacksSent: statsById?.get(r.playerId)?.attacksSent ?? 0,
+      attacksNullified: statsById?.get(r.playerId)?.attacksNullified ?? 0,
       playerId: r.playerId,
       profileId: profileById.get(r.playerId),
       name: r.name,
@@ -1494,7 +1529,17 @@ export class RoomServer {
     // Block E5: rate the match (heads-up/shortlist) before it rides to the log and the wire. The
     // duration is measured from the nominal start (the countdown target), i.e. actual play time.
     const durationMs = room.matchStartAt !== null ? this.now() - room.matchStartAt : 0
-    this.rateMatch(room, results, durationMs)
+    // Block G: single-round leagues read the counters straight off the MatchState — the map entry
+    // is deleted just above, but `state` was captured before that and stays valid.
+    const statsById = new Map<string, ParticipantMatchStats>()
+    for (const p of room.players) {
+      statsById.set(p.id, {
+        perfectClears: state?.certifiedPerfectClears(p.id) ?? 0,
+        attacksSent: state?.certifiedAttacksSent(p.id) ?? 0,
+        attacksNullified: state?.certifiedAttacksNullified(p.id) ?? 0,
+      })
+    }
+    this.rateMatch(room, results, durationMs, statsById)
     this.matchLog.event(room.code, 'match_over', winner?.id, {
       reason,
       detail,
@@ -1538,6 +1583,10 @@ export class RoomServer {
       }
     }
     room.eliminated.add(slot.id)
+    // Block G: losing the connection (grace-expired drop, or a reload that cost the seat its
+    // board) marks the seat for the P5 early-exit penalty at rating time. Voluntary exits,
+    // surrenders, topouts and anticheat forfeits do NOT mark (owner decision 1, PLAN_BLOCK_G).
+    if (reason === 'disconnect' || reason === 'reload') room.disconnectedSeats.add(slot.id)
     this.matchLog.event(room.code, 'player_eliminated', slot.id, {
       seat: slot.playerIndex,
       name: slot.name,
@@ -1567,10 +1616,12 @@ export class RoomServer {
     room.phase = 'lobby'
     room.eliminated.clear() // a rematch is a clean slate
     // Block E3 (bo4): a rematch is a brand-new series — round 1, an empty scoreboard, no break running.
+    room.disconnectedSeats.clear() // block G: a rematch is a clean slate for the penalty marks too
     room.round = 0
     room.seriesWins.clear()
     room.seriesLines.clear()
     room.betweenRounds = false
+    room.seriesStats.clear() // block G
     // Block E4: the match clock is reset with the room.
     room.matchStartAt = null
     room.matchLimitSec = null
@@ -1834,6 +1885,8 @@ export class RoomServer {
       targeting,
       password: null,
       eliminated: new Set(),
+      disconnectedSeats: new Set(),
+      seriesStats: new Map(),
       forceStartArmed: false,
       readyCheckTimer: null,
       round: 0,
@@ -1995,6 +2048,9 @@ export class RoomServer {
       // remaining player wins by forfeit; with more seats the verdict stays honest this way too.
       const opponent = this.firstOtherPlayer(room, slot)
       // Reaching this line means the grace ran out (a walk-out already closed the match above).
+      // Block G: heads-up marks the drop too — the S-values there are 1/0, so the penalty is an
+      // arithmetic no-op, but the flag keeps the log and any future model honest.
+      if (reason === 'disconnect_timeout') room.disconnectedSeats.add(slot.id)
       this.matchOver(room, 'forfeit', opponent, reason === 'left' ? 'left_room' : 'disconnect')
     }
     this.removePlayer(room, slot, reason)

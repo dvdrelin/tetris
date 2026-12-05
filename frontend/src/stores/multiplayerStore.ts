@@ -36,6 +36,10 @@ export interface MyProfileView {
   gamesPlayed: number
   wins: number
   totalLinesCleared: number
+  /** Block G: lifetime counters (server-side; no UI yet — owner decision 7). */
+  perfectClears: number
+  totalAttacksSent: number
+  totalAttacksNullified: number
   lastMatchAt: string | null
 }
 

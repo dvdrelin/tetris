@@ -5,7 +5,7 @@ import {
   TIERS, tierForMmr, START_MMR, kFactorFor,
   ffaSValue, headsUpSValue, applyEliminationPenalty,
   expectedScore, ffaExpectedScore, mmrDelta, evolveRd, RD_FLOOR, RD_CEIL,
-  expForPlacement, durationBonus, expNeeded, levelFromExp,
+  expForPlacement, durationBonus, expNeeded, levelFromExp, EXP_PER_PERFECT_CLEAR,
 } from '@neon-tetris/shared'
 
 describe('block E5: tiers (P8 thresholds)', () => {
@@ -151,6 +151,10 @@ describe('block E5: EXP and levels', () => {
     expect(durationBonus(120_000)).toBe(0)
     expect(durationBonus(120_001)).toBe(5)
     expect(durationBonus(600_000)).toBe(5)
+  })
+
+  test('block G: the perfect-clear EXP bonus is a flat +10 per PC (doc §2.1)', () => {
+    expect(EXP_PER_PERFECT_CLEAR).toBe(10)
   })
 
   test('the level curve uses the approved formula expNeeded(n) = 100·n·(1+0.15·n)', () => {

@@ -283,6 +283,112 @@ describe('garbage state of the replay board (reported garbageRows counter)', () 
 // Block E (GDD §1.3, §3.2): multi-player attack targeting and elimination. `top`/`random` pick the
 // victim when the attack *fires* (the ranking may have moved since the lock); `all` duplicates to
 // every alive opponent at lock time; an eliminated seat receives nothing and its own attacks die.
+// Block G (docs/PLAN_BLOCK_G.md): the per-player certified counters — perfect clears (profile
+// field + the +10 EXP bonus each), garbage rows actually sent (cap-trimmed; cancelled excluded)
+// and rows the player neutralised (counteract + PC immunity; elimination cancels are NOT
+// nullifications). Same board staging as the attack-pipeline tests above.
+describe('block G: certified per-player counters', () => {
+  /** A tetris board: four full rows cleared by a vertical I, one survivor above (not a PC). */
+  function tetrisBoard(): number[][] {
+    const grid = fillBottomRows(emptyGrid(), 4, 9)
+    grid[15][0] = 1
+    return grid
+  }
+
+  /** The PC setup from the attack-pipeline tests: an O completes two rows and empties the board. */
+  function pcLock(state: MatchState, step: number): void {
+    state.debugInjectBoard('A', fillBottomRows(emptyGrid(), 2, 8))
+    expect(state.applyLock('A', lock(step, 'O', 8, 18, 0, 2)).accepted).toBe(true)
+  }
+
+  test('perfect clear increments the PC counter; a clear with a survivor does not', () => {
+    const state = makeState()
+    pcLock(state, 1)
+    expect(state.certifiedPerfectClears('A')).toBe(1)
+    expect(state.certifiedPerfectClears('B')).toBe(0)
+    // A tetris that leaves a survivor above the cleared rows is a clear, not a perfect clear.
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(2, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    expect(state.certifiedPerfectClears('A')).toBe(1)
+  })
+
+  test('two perfect clears accumulate', () => {
+    const state = makeState()
+    pcLock(state, 1)
+    pcLock(state, 2)
+    expect(state.certifiedPerfectClears('A')).toBe(2)
+  })
+
+  test('sent rows count at scheduling in the all branch, cap-trimmed to what actually lands', () => {
+    const state = makeState() // targeting 'all': rows are queued to B at lock time
+    expect(state.certifiedAttacksSent('A')).toBe(0)
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    expect(state.certifiedAttacksSent('A')).toBe(7)
+    expect(state.certifiedAttacksSent('B')).toBe(0)
+    // Combo tetrides 2 and 3 (9 + 11 rows) run into the 20-row pending cap: only 4 of the 11 land.
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(2, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    expect(state.certifiedAttacksSent('A')).toBe(16)
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(3, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    expect(state.certifiedAttacksSent('A')).toBe(20) // 7 + 9 + 4: the cap-cut 7 rows were never sent
+    expect(pendingRowCount(state, 'B')).toBe(20)
+  })
+
+  test('deferred attacks count only after they fire, with the cap applied at fire time', () => {
+    const state = makeState(false, 12345, 'top')
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    expect(state.certifiedAttacksSent('A')).toBe(0) // nothing fired yet
+    clock = 1900
+    const { resolved } = state.resolveDueAttacks(1900)
+    expect(resolved).toHaveLength(1)
+    expect(state.certifiedAttacksSent('A')).toBe(7)
+  })
+
+  test('counteract counts the cancelled arrival rows as the defender\'s nullification', () => {
+    const state = makeState()
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true) // 7 rows to B at t=1900
+    expect(state.certifiedAttacksNullified('B')).toBe(0)
+    state.debugInjectBoard('B', fillBottomRows(emptyGrid(), 1, 7))
+    clock = 1300
+    const v = state.applyLock('B', lock(1, 'L', 7, 18, 0, 1)) // self-clear cancels the pending arrival
+    expect(v.accepted).toBe(true)
+    expect(state.certifiedAttacksNullified('B')).toBe(7)
+    expect(state.certifiedAttacksNullified('A')).toBe(0)
+  })
+
+  test('perfect-clear immunity drops count as the victim\'s nullification', () => {
+    const state = makeState()
+    pcLock(state, 1) // A's PC at t=1000 → immunity window until t=2000
+    clock = 1100
+    state.debugInjectBoard('B', fillBottomRows(emptyGrid(), 1, 7))
+    expect(state.applyLock('B', lock(1, 'L', 7, 18, 0, 1)).accepted).toBe(true) // 1 row to A at t=1500
+    const absorbed = state.takeDueArrivals('A', 1500)
+    expect(absorbed.delivered).toHaveLength(0)
+    expect(absorbed.cancelled).toHaveLength(1)
+    expect(state.certifiedAttacksNullified('A')).toBe(1)
+  })
+
+  test('elimination neither changes sent counters nor counts as nullification', () => {
+    const state = makeState()
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true) // 7 rows to B
+    state.eliminatePlayer('B')
+    expect(state.certifiedAttacksSent('A')).toBe(7) // counted when the rows were scheduled; not retroactive
+    expect(state.certifiedAttacksNullified('B')).toBe(0) // 'eliminated' cancels are not player nullifications
+  })
+
+  test('unknown seats read as null, like certifiedLines', () => {
+    const state = makeState()
+    expect(state.certifiedPerfectClears('ghost')).toBeNull()
+    expect(state.certifiedAttacksSent('ghost')).toBeNull()
+    expect(state.certifiedAttacksNullified('ghost')).toBeNull()
+  })
+})
+
 describe('block E: targeting and elimination', () => {
   function state3(targeting: TargetingMode, seed = 12345): MatchState {
     clock = 1000

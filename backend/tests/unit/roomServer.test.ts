@@ -6,6 +6,7 @@ import { EventEmitter } from 'events'
 import {
   ClientMsgType, ServerMsgType, MpErrorCode, RoomSnapshot, ServerMessage,
   PieceFactoryProvider, PIECE_SHAPES, GAME_CONFIG, PieceLockPayload,
+  ffaSValue, ffaExpectedScore, mmrDelta,
 } from '@neon-tetris/shared'
 import { RoomServer, ClientSocket } from '../../src/servers/roomServer'
 import { MP_CONFIG } from '../../src/config/mpConfig'
@@ -972,6 +973,246 @@ describe('block E4: spectators', () => {
     // The spectator receives the same MatchOver (read-only) and the clock stops.
     expect(spec.lastOf(ServerMsgType.MatchOver)).toBeTruthy()
     expect(host.ws.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('over')
+  })
+})
+
+// ===== Block G: the disconnect penalty reaches the rating (docs/PLAN_BLOCK_G.md, decisions 1-3) =====
+
+describe('block G: disconnect penalty in the rating', () => {
+  function ratingServer(): { server: RoomServer; profiles: ProfileService; cleanup: () => void } {
+    const dir = mkdtempSync(join(tmpdir(), 'neon-room-disconnect-'))
+    const profiles = new ProfileService({ dbPath: join(dir, 'players.json') })
+    const server = new RoomServer({ now, graceMs: 5_000, profileService: profiles })
+    return { server, profiles, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+  }
+
+  /** A room of `n` seats (profile ids pid-0000..), all ready, the match running. */
+  function field(server: RoomServer, league: 'heads_up' | 'shortlist' | 'bo4', n: number) {
+    const seats: { ws: FakeSocket; playerId: string; token: string }[] = []
+    const host = connect(server)
+    host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', profileId: 'pid-0000', league } })
+    const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const hostCreated = host.lastOf(ServerMsgType.RoomCreated).payload
+    seats.push({ ws: host, playerId: hostCreated.playerId, token: hostCreated.token })
+    for (let i = 1; i < n; i++) {
+      const ws = connect(server)
+      ws.emitMessage({ type: ClientMsgType.JoinRoom, payload: { code, name: `Guest${i}`, profileId: `pid-000${i}` } })
+      const created = ws.lastOf(ServerMsgType.RoomCreated).payload
+      seats.push({ ws, playerId: created.playerId, token: created.token })
+    }
+    for (const s of seats) s.ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    return { seats, code, ids: seats.map((s) => s.playerId), tokens: seats.map((s) => s.token) }
+  }
+
+  test('shortlist: a grace-expired drop is rated with S×0.5 — the penalty bites on mid placements', () => {
+    jest.useFakeTimers()
+    const { server, profiles, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'shortlist', 4) // A(host), B, C, D
+      // Elimination ORDER matters for the tie-break (latest-out ranks first on equal lines): B
+      // concedes first, C drops second (marked), D concedes last — so C lands 3rd with S=1/3 and
+      // the penalty actually bites (first-out would sit last with S=0, an arithmetic no-op).
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender }) // B out (elim order 0)
+      seats[2].ws.emit('close') // C loses the socket
+      jest.advanceTimersByTime(5_000 + 1) // grace expires → eliminateSeat('disconnect') → mark (elim order 1)
+      seats[3].ws.emitMessage({ type: ClientMsgType.Surrender }) // D out → survivors [A] → last_standing
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.reason).toBe('last_standing')
+      // Standings: A 1st; the eliminated seats tie on lines (0), so the latest-out ranks first:
+      // D 2nd, C 3rd, B 4th. C is the disconnected seat — its honest S (1/3) is halved.
+      expect(over.payload.results.map((r: any) => r.playerId)).toEqual([ids[0], ids[3], ids[2], ids[1]])
+      const byId = new Map(over.payload.results.map((r: any) => [r.playerId, r]))
+      // K_FFA=32, equal MMR 1000 → Expected 0.5 for every seat.
+      expect(byId.get(ids[0]).rating.mmrDelta).toBeCloseTo(16, 5) // S=1.0
+      expect(byId.get(ids[3]).rating.mmrDelta).toBeCloseTo(16 / 3, 5) // S=2/3 → 32×(2/3−1/2)
+      expect(byId.get(ids[2]).rating.mmrDelta).toBeCloseTo(-32 / 3, 5) // S=1/3 → 1/6 → 32×(1/6−1/2)
+      expect(byId.get(ids[1]).rating.mmrDelta).toBeCloseTo(-16, 5) // S=0.0
+      expect(byId.get(ids[2]).rating.expGained).toBe(30) // 3rd place, no duration bonus
+      // The store advanced with the penalised delta too.
+      expect(profiles.getProfile('pid-0002')?.mmr).toBeCloseTo(1000 - 32 / 3, 5)
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
+  })
+
+  test('shortlist: a reload elimination carries the penalty too (no dodge through the reload)', () => {
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'shortlist', 3) // A, B, C
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender }) // B out first
+      seats[2].ws.emitMessage({ type: ClientMsgType.Surrender, payload: { cause: 'reload' } }) // C: board lost
+      // Survivors [A] → last_standing. C left later than B, so with all lines at 0 C ranks 2nd.
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.results.map((r: any) => r.playerId)).toEqual([ids[0], ids[2], ids[1]])
+      const c = over.payload.results.find((r: any) => r.playerId === ids[2])
+      // C's honest S = ffaSValue(2,3) = 0.5 → penalised to 0.25 → 32×(0.25−0.5) = −8.
+      // Without the mark it would be 0 — the penalty is what separates the two.
+      expect(c.rating.mmrDelta).toBeCloseTo(-8, 5)
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('shortlist: a bare surrender does NOT carry the penalty (voluntary exit)', () => {
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'shortlist', 3)
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender }) // B out first
+      seats[2].ws.emitMessage({ type: ClientMsgType.Surrender }) // C concedes too
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      const c = over.payload.results.find((r: any) => r.playerId === ids[2])
+      // Same standing as the reload test (C 2nd, S=0.5) — but voluntary: delta stays 0.
+      expect(c.rating.mmrDelta).toBeCloseTo(0, 5)
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('shortlist: walking out mid-match does NOT carry the penalty either', () => {
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'shortlist', 3)
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender }) // B out first
+      seats[2].ws.emitMessage({ type: ClientMsgType.LeaveRoom }) // C walks out ('left')
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.results.map((r: any) => r.playerId)).toEqual([ids[0], ids[2], ids[1]])
+      const c = over.payload.results.find((r: any) => r.playerId === ids[2])
+      expect(c.rating.mmrDelta).toBeCloseTo(0, 5)
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('bo4: a drop in any round penalises the series verdict — the mark spans the rounds', () => {
+    jest.useFakeTimers()
+    const { server, profiles, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'bo4', 4) // round 1 running
+      seats[2].ws.emit('close') // C drops in round 1
+      jest.advanceTimersByTime(5_000 + 1) // grace → eliminateSeat('disconnect') → mark
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender }) // B out of round 1
+      seats[3].ws.emitMessage({ type: ClientMsgType.Surrender }) // D out → survivors [A] → A wins round 1
+      expect(seats[0].ws.lastOf(ServerMsgType.RoundOver).payload.round).toBe(1)
+      // Rounds 2..N: B and D keep conceding, C stays a ghost seat (eliminated lists reset each
+      // round, the disconnect mark does not). Nobody scores, so each round ends on the clock
+      // with a draw (topScorer is null at zero lines).
+      for (let round = 2; round <= MP_CONFIG.bo4MaxRounds; round++) {
+        jest.advanceTimersByTime(MP_CONFIG.bo4BreakMs + 50)
+        expect(seats[0].ws.lastOf(ServerMsgType.GameStart).payload.round).toBe(round)
+        seats[1].ws.emitMessage({ type: ClientMsgType.Surrender })
+        seats[3].ws.emitMessage({ type: ClientMsgType.Surrender })
+        jest.advanceTimersByTime(MP_CONFIG.bo4RoundTimeLimitSec * 1000 + 1)
+      }
+      // The last round closes the series → endSeries rates it once.
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.reason).toBe('points')
+      expect(over.payload.winnerId).toBe(ids[0]) // A took round 1; nobody scores from round 2 on
+      // Standings: A 1st (1 win), the winless seats follow in roster order: B 2nd, C 3rd, D 4th.
+      expect(over.payload.results.map((r: any) => r.playerId)).toEqual([ids[0], ids[1], ids[2], ids[3]])
+      // K_BO4=24, equal MMR → Expected 0.5. C sits 3rd: S = 1/3, penalised to 1/6 →
+      // 24 × (1/6 − 1/2) = −8. Without the mark it would be −4.
+      const c = over.payload.results.find((r: any) => r.playerId === ids[2])
+      expect(c.rating.mmrDelta).toBeCloseTo(-8, 5)
+      expect(profiles.getProfile('pid-0002')?.gamesPlayed).toBe(1) // rated once, at the series verdict
+      // The series-stats plumbing (endRound accumulation → endSeries → rateMatch) runs clean too.
+      expect(profiles.getProfile('pid-0002')?.perfectClears).toBe(0)
+      expect(profiles.getProfile('pid-0002')?.totalAttacksSent).toBe(0)
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
+  })
+
+  test('a rematch clears the penalty marks: the second match rates everyone honestly', () => {
+    jest.useFakeTimers()
+    const { server, profiles, cleanup } = ratingServer()
+    try {
+      const { seats, code, ids, tokens } = field(server, 'shortlist', 4)
+      // Match 1: B concedes, C drops (marked, elim order 1 → 3rd place), D concedes last — C is
+      // penalised at the verdict. (Same elimination order as the first test: the mark must bite.)
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender })
+      seats[2].ws.emit('close')
+      jest.advanceTimersByTime(5_000 + 1)
+      seats[3].ws.emitMessage({ type: ClientMsgType.Surrender })
+      const first = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      const c1 = first.payload.results.find((r: any) => r.playerId === ids[2])
+      expect(c1.rating.mmrDelta).toBeCloseTo(-32 / 3, 5) // penalised 3rd place
+      // Snapshot the MMRs match 1 left behind — match 2 rates against these, not the start values.
+      const mmrAfterFirst = ids.map((_, i) => profiles.getProfile(`pid-000${i}`)!.mmr)
+
+      // Rematch: the first ready reopens the lobby; C takes its seat back with the token.
+      seats[0].ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+      expect(seats[0].ws.lastOf(ServerMsgType.RoomSnapshot).payload.room.phase).toBe('lobby')
+      const rejoin = connect(server)
+      rejoin.emitMessage({ type: ClientMsgType.RejoinRoom, payload: { code, token: tokens[2] } })
+      expect(rejoin.lastOf(ServerMsgType.RoomCreated)).toBeTruthy() // the rejoin took the seat
+      // Everyone readies again; match 2 runs without any disconnect this time.
+      seats[1].ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+      seats[3].ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+      rejoin.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } }) // C's new socket
+      expect(seats[0].ws.lastOf(ServerMsgType.GameStart)).toBeTruthy() // match 2 is running
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender }) // B out (elim order 0)
+      rejoin.emitMessage({ type: ClientMsgType.Surrender }) // C out (elim order 1)
+      seats[3].ws.emitMessage({ type: ClientMsgType.Surrender }) // D out (elim order 2)
+      const second = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      // Standings: A 1st; elimOrder desc → D 2nd, C 3rd, B 4th. C is 3rd again — but with no
+      // mark this time. Match 2 rates against the MMRs match 1 left behind, so the honest delta
+      // is recomputed from the store snapshot: S = ffaSValue(3,4) = 1/3, no penalty.
+      expect(second.payload.results.map((r: any) => r.playerId)).toEqual([ids[0], ids[3], ids[2], ids[1]])
+      const c2 = second.payload.results.find((r: any) => r.playerId === ids[2])
+      const expected2 = ffaExpectedScore(mmrAfterFirst[2], [mmrAfterFirst[0], mmrAfterFirst[1], mmrAfterFirst[3]])
+      const honest = mmrDelta(32, ffaSValue(3, 4), expected2)
+      const penalised = mmrDelta(32, ffaSValue(3, 4) * 0.5, expected2)
+      expect(c2.rating.mmrDelta).toBeCloseTo(honest, 5)
+      // And it is strictly the honest one — the halved-S variant is markedly more negative.
+      expect(c2.rating.mmrDelta).toBeGreaterThan(penalised)
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
+  })
+
+  test('profile stats plumbing: a clean match leaves the new counters at zero, rating intact', () => {
+    const { server, profiles, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'heads_up', 2)
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender })
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.results.find((r: any) => r.playerId === ids[0]).rating.mmrDelta).toBeCloseTo(24, 5)
+      // The stats wiring (matchOver → statsById → participants → applyMatchResults) runs clean:
+      // the record carries the new fields, zero when nothing was cleared (the counters themselves
+      // are covered by the matchState unit tests; a full replay harness is out of block-G scope).
+      for (const pid of ['pid-0000', 'pid-0001']) {
+        const rec = profiles.getProfile(pid)
+        expect(rec?.perfectClears).toBe(0)
+        expect(rec?.totalAttacksSent).toBe(0)
+        expect(rec?.totalAttacksNullified).toBe(0)
+      }
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('heads_up: the drop flag rides consistently; the penalty is an arithmetic no-op (S is 1/0)', () => {
+    jest.useFakeTimers()
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'heads_up', 2)
+      seats[1].ws.emit('close') // the guest drops; grace expires → forfeit
+      jest.advanceTimersByTime(5_000 + 1)
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.reason).toBe('forfeit')
+      expect(over.payload.detail).toBe('disconnect')
+      // K=48, equal MMR: the classic ±24. The loser's S=0 halved is still 0 — nothing changes.
+      const host = over.payload.results.find((r: any) => r.playerId === ids[0])
+      const guest = over.payload.results.find((r: any) => r.playerId === ids[1])
+      expect(host.rating.mmrDelta).toBeCloseTo(24, 5)
+      expect(guest.rating.mmrDelta).toBeCloseTo(-24, 5)
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
   })
 })
 
