@@ -118,7 +118,7 @@
 - Garbage-защита best_score строже, чем у счётчиков G3: `Number.isFinite(rawScore) ? max(0, floor) : 0`. У G3-счётчиков тот же `Math.max(0, Math.floor(NaN)) = NaN` — теоретическая дыра, но в production-пути числа сертифицированные (не NaN); не чинил вне объёма (можно отдельной мелкой задачей).
 - `GET /api/mp/profile` отдаёт `bestScore` автоматически (запись сериализуется целиком); `MyProfileView` += зеркало (UI — I1).
 
-### H4 — доки + полный прогон — ~70 строк доков
+### H4 — доки + полный прогон — ~70 строк доков ✅ (2026-12-05)
 
 - `design.game/05_RATING_ELO_SYSTEM.md`: §1 — заметка «реализовано (блок H)» (формула по
   таблице 1.1/1.2); §8 — «Match Score» и `best_score` переезжают в реализованное; список
@@ -126,8 +126,8 @@
 - `design.game/README.md`: строка таблицы 05 + блок-нота H (формат как у F/G).
 - `docs/PLAN_BLOCK_H.md` — статусы этапов (вести по ходу).
 - E2E: новых нет (преемник решения №8 блока G); Playwright остаётся 67 зелёными.
-- Гейты: полный прогон — backend jest, frontend jest, tsc, vue-tsc, build, playwright.
-- PR `dev/block-h` → develop (мердж — только владельцем).
+- Гейты: полный прогон — backend jest, frontend jest, tsc, vue-tsc, build, playwright. ✅ (backend 264, frontend 310, tsc 0, vue-tsc 0, build 0, playwright 67/67).
+- PR `dev/block-h` → develop (мердж — только владельцем). ✅ PR #5.
 
 ### I1 — UI профиля и скора (frontend, после мерджа H) — ~110 строк + ~4 теста
 
