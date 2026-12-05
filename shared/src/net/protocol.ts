@@ -37,6 +37,14 @@ export enum ClientMsgType {
   ForceStart = 'force_start',
   /** Block E4: watch a room without taking a seat (04_SPECTATOR_MODE.md). Read-only. */
   SpectateRoom = 'spectate_room',
+  /** Block F (05_RATING §4): enter the matchmaking queue of a league. */
+  QueueJoin = 'queue_join',
+  /** Block F: leave the queue (cancel the search). */
+  QueueLeave = 'queue_leave',
+  /** Block F: confirm the proposed match (pre-match popup, §4.2). */
+  QueueConfirm = 'queue_confirm',
+  /** Block F: decline the proposed match — the rest return to the queue. */
+  QueueDecline = 'queue_decline',
 }
 
 /**
@@ -95,6 +103,25 @@ export interface SpectateRoomPayload {
   name?: string;
   /** Required only when the room was created with a password. */
   password?: string;
+  client?: ClientInfoPayload;
+}
+
+/**
+ * Block F (05_RATING §4): enter the matchmaking queue of a league. The queue admits only clients
+ * that carry a `profileId` (the client always generates one, block E1): the MMR/RD used for
+ * matching are read from the profile store, never trusted from the wire. `targeting` is a
+ * *preference* and does not split the queue (§4.3): when the match forms, the room takes the
+ * preference of the first player in the queue.
+ */
+export interface QueueJoinPayload {
+  /** League to search in. Default `heads_up`; an unknown value is rejected. */
+  league?: LeagueType;
+  /** Attack-targeting preference (shortlist/bo4 rooms); heads-up is always `top`. */
+  targeting?: TargetingMode;
+  /** The joiner's persistent anonymous profile id — required (ratings key on it). */
+  profileId?: string;
+  /** Display name for the match-found cards (sanitized server-side). */
+  name?: string;
   client?: ClientInfoPayload;
 }
 
@@ -234,7 +261,11 @@ export type ClientMessage =
   | { type: ClientMsgType.Ping; payload?: PingPayload }
   | { type: ClientMsgType.ConnTest; payload: ConnTestPayload }
   | { type: ClientMsgType.ForceStart; payload?: Record<string, never> }
-  | { type: ClientMsgType.SpectateRoom; payload: SpectateRoomPayload };
+  | { type: ClientMsgType.SpectateRoom; payload: SpectateRoomPayload }
+  | { type: ClientMsgType.QueueJoin; payload?: QueueJoinPayload }
+  | { type: ClientMsgType.QueueLeave; payload?: Record<string, never> }
+  | { type: ClientMsgType.QueueConfirm; payload?: Record<string, never> }
+  | { type: ClientMsgType.QueueDecline; payload?: Record<string, never> };
 
 // ===== Server → Client =====
 
@@ -260,6 +291,10 @@ export enum ServerMsgType {
   MatchOver = 'match_over',
   /** Block E4: one-shot state for a spectator that just joined — room, live boards, match clock. */
   SpectatorWelcome = 'spectator_welcome',
+  /** Block F (05_RATING §4): the matchmaking queue state of the client (queued/found + wait). */
+  QueueStatus = 'queue_status',
+  /** Block F (05_RATING §4.2): the match formed — pre-match popup with a confirm countdown. */
+  MatchFound = 'match_found',
   Pong = 'pong',
   ConnTestAck = 'conn_test_ack', // one ack per probe frame, with the server's counters for this socket
   Error = 'error',
@@ -353,6 +388,37 @@ export interface SpectatorWelcomePayload {
   match: SpectatorMatchInfo | null;
   boards: SpectatorBoardState[];
   series?: RoomSeriesState | null;
+}
+
+// ===== Block F: matchmaking (05_RATING_ELO_SYSTEM.md §4) =====
+
+/**
+ * Block F (§4): the state of the client's own queue slot. `waitedSec` is the server-clock wait
+ * since `queue_join` — the lobby shows «ищем… Ns» from it; an exact `estimated_wait` is not
+ * computed in v1 (owner decision).
+ */
+export interface QueueStatusPayload {
+  state: 'queued' | 'found';
+  waitedSec: number;
+}
+
+/** One player card of the pre-match popup (§4.2): display name + the current MMR. */
+export interface MatchFoundPlayer {
+  name: string;
+  mmr: number;
+}
+
+/**
+ * Block F (§4.2): the match formed. Every participant gets this card and `confirmSec` seconds to
+ * confirm: all confirm → the server seats everyone into a room (auto-ready, the match starts);
+ * one declines or times out → the rest return to the queue with their `joined_at` kept.
+ */
+export interface MatchFoundPayload {
+  matchId: string;
+  league: LeagueType;
+  /** Seat order: the first listed is the first seated (host, its targeting becomes the room's). */
+  players: MatchFoundPlayer[];
+  confirmSec: number;
 }
 
 /** One row of the public lobby list (GET /api/mp/rooms). No passwords, no player ids. */
@@ -634,6 +700,8 @@ export type ServerMessage =
   | { type: ServerMsgType.ResyncRequest; payload: ResyncRequestPayload }
   | { type: ServerMsgType.MatchOver; payload: MatchOverPayload }
   | { type: ServerMsgType.SpectatorWelcome; payload: SpectatorWelcomePayload }
+  | { type: ServerMsgType.QueueStatus; payload: QueueStatusPayload }
+  | { type: ServerMsgType.MatchFound; payload: MatchFoundPayload }
   | { type: ServerMsgType.Pong; payload: PongPayload }
   | { type: ServerMsgType.ConnTestAck; payload: ConnTestAckPayload }
   | { type: ServerMsgType.Error; payload: MpErrorPayload };

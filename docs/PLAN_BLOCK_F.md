@@ -1,6 +1,6 @@
 # План блока F — Матчмейкинг (утверждён владельцем 2026-12-05)
 
-> Статус: **утверждён, НЕ начат**. Стартовать в отдельном чате, на ветке `dev/block-f`.
+> Статус: **в работе** (ветка `dev/block-f`). F1 ✅ 2026-12-05; далее F2–F4.
 > Спецификация: `design.game/05_RATING_ELO_SYSTEM.md` §4 (строки ~165–227).
 > База: `dev/block-e` (PR #2 → develop на ревью; **ветку dev/block-e не трогать до мерджа**).
 > После мерджа PR #2 — база F становится `develop` (rebase/retarget).
@@ -34,6 +34,15 @@
   Изоляция режимов (§4.3): очереди heads_up / shortlist / bo4 не смешиваются.
   injected `now` (как RoomServer) — юнит-тесты без реальных таймеров.
   MMR/RD брать из ProfileService.getProfile (ensureProfile при постановке в очередь).
+
+  **Статус: ✅ 2026-12-05.** protocol (QueueJoin/QueueLeave/QueueConfirm/QueueDecline,
+  QueueStatus/MatchFound + payload-типы), mpConfig (6 полей с env-оверрайдами),
+  services/matchmaker.ts (join/leave/requeue/tick/status, start/stop-интервал),
+  tests/unit/matchmaker.test.ts — 19 тестов (backend 212 = 193+19; frontend 301;
+  tsc/vue-tsc/build/playwright 65 — зелёные).
+  **Уточнение интерпретации §4.1 (для ревью владельца):** «в очереди > N с» отсчитывается по
+  старейшему участнику пары (её фактическое ожидание); у четвёрки shortlist — по первому в
+  очереди. Границы строгие: ровно 30 с — ещё база, ровно 60 с — ещё широкий допуск.
 
 ### F2 — Интеграция с комнатами — ~300 строк + ~10 тестов
 - Матч найден → `match_found` всем участникам; все confirmed → сервер создаёт комнату
