@@ -1218,6 +1218,183 @@ describe('block G: disconnect penalty in the rating', () => {
 
 // ===== Block E5: rating integration (RoomServer + ProfileService) =====
 
+// Block H (docs/PLAN_BLOCK_H.md): the certified Match Score on the verdict — win bonus, survival
+// time per seat (clamped at zero during the start countdown), caused-elimination attribution, and
+// the bo4 series total (round scores summed + the win bonus once). Standings stay wins/lines.
+describe('block H: match score on the verdict', () => {
+  // Same helpers as the block G describe — kept local on purpose (no refactoring of merged tests).
+  function ratingServer(): { server: RoomServer; profiles: ProfileService; cleanup: () => void } {
+    const dir = mkdtempSync(join(tmpdir(), 'neon-room-score-'))
+    const profiles = new ProfileService({ dbPath: join(dir, 'players.json') })
+    const server = new RoomServer({ now, graceMs: 5_000, profileService: profiles })
+    return { server, profiles, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+  }
+
+  function field(server: RoomServer, league: 'heads_up' | 'shortlist' | 'bo4', n: number) {
+    const seats: { ws: FakeSocket; playerId: string; token: string }[] = []
+    const host = connect(server)
+    host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', profileId: 'pid-0000', league } })
+    const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const hostCreated = host.lastOf(ServerMsgType.RoomCreated).payload
+    seats.push({ ws: host, playerId: hostCreated.playerId, token: hostCreated.token })
+    for (let i = 1; i < n; i++) {
+      const ws = connect(server)
+      ws.emitMessage({ type: ClientMsgType.JoinRoom, payload: { code, name: `Guest${i}`, profileId: `pid-000${i}` } })
+      const created = ws.lastOf(ServerMsgType.RoomCreated).payload
+      seats.push({ ws, playerId: created.playerId, token: created.token })
+    }
+    for (const s of seats) s.ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    return { seats, code, ids: seats.map((s) => s.playerId), tokens: seats.map((s) => s.token) }
+  }
+
+  test('bare surrenders: the winner takes +50 and nobody goes negative (countdown clamp)', () => {
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'shortlist', 3) // A, B, C — the countdown has not elapsed
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender })
+      seats[2].ws.emitMessage({ type: ClientMsgType.Surrender })
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      const byId = new Map(over.payload.results.map((r: any) => [r.playerId, r]))
+      // No clears, no garbage, and every exit happens during the start countdown — survival must
+      // clamp at zero, never pay negative points.
+      expect(byId.get(ids[0]).score).toBe(50)
+      expect(byId.get(ids[1]).score).toBe(0)
+      expect(byId.get(ids[2]).score).toBe(0)
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('survival pays 1 point per 10 s of seat life — eliminated seats stop at their exit', () => {
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'shortlist', 3) // A, B, C
+      clock += 27_000 // 2 s countdown + 25 s of play: B exits with 25 s of life
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender })
+      clock += 15_000 // C lives 40 s in total, A the whole time
+      seats[2].ws.emitMessage({ type: ClientMsgType.Surrender })
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      const byId = new Map(over.payload.results.map((r: any) => [r.playerId, r]))
+      expect(byId.get(ids[0]).score).toBe(50 + 4) // winner: +50 and 40 s of survival
+      expect(byId.get(ids[2]).score).toBe(4) // C: 40 s, no win bonus
+      expect(byId.get(ids[1]).score).toBe(2) // B: exited at 25 s
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('heads-up forfeit pays the winner +50 — a forfeit is not a top-out, no ElimBonus', () => {
+    jest.useFakeTimers()
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'heads_up', 2) // A, B
+      seats[1].ws.emit('close')
+      jest.advanceTimersByTime(5_000 + 1) // grace expires → the forfeit verdict
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.reason).toBe('forfeit')
+      const byId = new Map(over.payload.results.map((r: any) => [r.playerId, r]))
+      expect(byId.get(ids[0]).score).toBe(50) // winner only
+      expect(byId.get(ids[1]).score).toBe(0) // the dropped seat: forfeit ≠ top-out
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
+  })
+
+  test('bo4: the series score sums the round scores and pays the win bonus once', () => {
+    jest.useFakeTimers()
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'bo4', 2) // round 1 running
+      // Round 1: B exits at 25 s of play → both seats bank 2 survival points into the series.
+      clock += 27_000
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender })
+      jest.advanceTimersByTime(MP_CONFIG.bo4BreakMs + 50) // → round 2
+      clock += 12_000 // 10 s of play in round 2 → +1 each
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender })
+      jest.advanceTimersByTime(MP_CONFIG.bo4BreakMs + 50) // → round 3
+      clock += 12_000
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender }) // A takes round 3 → series 3-0
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.reason).toBe('points')
+      const byId = new Map(over.payload.results.map((r: any) => [r.playerId, r]))
+      expect(byId.get(ids[0]).wins).toBe(3)
+      // Survival resets per round (2+1+1 = 4); the +50 rides once, on the series winner.
+      expect(byId.get(ids[0]).score).toBe(4 + 50)
+      expect(byId.get(ids[1]).score).toBe(4)
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
+  })
+
+  test('a top-out caused by garbage pays its +20 to the attributed attacker', () => {
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids, code } = field(server, 'shortlist', 2) // A, B
+      // The attribution mechanism itself is covered in matchState.test (block H); here we stage
+      // the state a top-out would find — "A's garbage last reached B's queue" — and check the
+      // room wiring: eliminateSeat reads it, credits A, and the verdict carries the +20.
+      const state = (server as any).matchStates.get(code)
+      ;(state as any).lastAttackerByVictim.set(ids[1], ids[0])
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender, payload: { cause: 'topout' } })
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      const byId = new Map(over.payload.results.map((r: any) => [r.playerId, r]))
+      expect(byId.get(ids[0]).score).toBe(50 + 20) // win + caused elimination
+      expect(byId.get(ids[1]).score).toBe(0)
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('an elimination attributed to an already-out seat pays nobody', () => {
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids, code } = field(server, 'shortlist', 3) // A, B, C
+      const state = (server as any).matchStates.get(code)
+      ;(state as any).lastAttackerByVictim.set(ids[2], ids[0]) // C's last garbage came from A
+      seats[0].ws.emitMessage({ type: ClientMsgType.Surrender }) // A out first — the attribution goes stale
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender, payload: { cause: 'topout' } }) // B tops out
+      const over = seats[2].ws.lastOf(ServerMsgType.MatchOver) // C is the winner
+      const byId = new Map(over.payload.results.map((r: any) => [r.playerId, r]))
+      expect(byId.get(ids[2]).score).toBe(50) // win only — A was out, no +20 for anyone
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('the certified score lands in the profile as best_score', () => {
+    const { server, profiles, cleanup } = ratingServer()
+    try {
+      const { seats, ids } = field(server, 'shortlist', 2) // A, B
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender })
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      const byId = new Map(over.payload.results.map((r: any) => [r.playerId, r]))
+      expect(byId.get(ids[0]).score).toBe(50)
+      // The same number rides into the profile store — the best_score source (H3).
+      expect(profiles.getProfile('pid-0000')?.bestScore).toBe(50)
+      expect(profiles.getProfile('pid-0001')?.bestScore).toBe(0)
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('a reload elimination is not a top-out — no ElimBonus even with staged attribution', () => {
+    const { server, cleanup } = ratingServer()
+    try {
+      const { seats, ids, code } = field(server, 'shortlist', 2) // A, B
+      const state = (server as any).matchStates.get(code)
+      ;(state as any).lastAttackerByVictim.set(ids[1], ids[0])
+      seats[1].ws.emitMessage({ type: ClientMsgType.Surrender, payload: { cause: 'reload' } })
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      const byId = new Map(over.payload.results.map((r: any) => [r.playerId, r]))
+      expect(byId.get(ids[0]).score).toBe(50) // win only
+    } finally {
+      cleanup()
+    }
+  })
+})
+
 describe('block E5: rating rides on match_over', () => {
   function ratingServer(): { server: RoomServer; profiles: ProfileService; cleanup: () => void } {
     const dir = mkdtempSync(join(tmpdir(), 'neon-room-rating-'))

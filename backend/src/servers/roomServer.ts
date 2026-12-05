@@ -22,6 +22,7 @@ import {
   PieceLockPayload, PieceType, ConnTestPayload, ConnTestAckPayload, ConnTransportStats, MpErrorPayload,
   ClientInfoPayload, PieceTrace, ClientDiagPayload, PIECE_SHAPES, GAME_CONFIG,
   normalizeRoomCode, normalizePlayerName,
+  SCORE_PERFECT_CLEAR, SCORE_PER_NULLIFIED_ROW, SCORE_WIN, SCORE_ELIM,
   LeagueType, TargetingMode, RoomListItem, EliminationReason, RoundOverReason, RoomSeriesState,
   SpectatorWelcomePayload, SpectatorBoardState,
 } from '@neon-tetris/shared'
@@ -110,6 +111,12 @@ interface Room {
   seriesWins: Map<string, number>
   /** Block E3 (bo4): certified lines summed across rounds, per playerId (the series tie-break). */
   seriesLines: Map<string, number>
+  /** Block H (§1.1): survival time per seat in the running round/match (ms) — the SurvivalScore input. */
+  aliveMsBySeat: Map<string, number>
+  /** Block H (§1.1): top-out eliminations caused per seat in the running round (attribution, decision 2). */
+  eliminationsCaused: Map<string, number>
+  /** Block H (bo4, decision 3): per-round Match Scores summed across the series; standings stay wins/lines. */
+  seriesScores: Map<string, number>
   /** Block E3 (bo4): true while the between-rounds break runs (gameplay is frozen). */
   betweenRounds: boolean
   /** Block E3 (bo4): timer that starts the next round once the break elapses. */
@@ -398,6 +405,9 @@ export class RoomServer {
       round: 0,
       seriesWins: new Map(),
       seriesLines: new Map(),
+      aliveMsBySeat: new Map(),
+      eliminationsCaused: new Map(),
+      seriesScores: new Map(),
       betweenRounds: false,
       breakTimer: null,
       spectators: new Set(),
@@ -1026,6 +1036,9 @@ export class RoomServer {
       room.seriesWins.clear()
       room.seriesStats.clear() // block G: the series counters start fresh with the series
       room.seriesLines.clear()
+      room.aliveMsBySeat.clear() // block H
+      room.eliminationsCaused.clear() // block H
+      room.seriesScores.clear() // block H: the series score starts fresh with the series
       room.betweenRounds = false
       // Block E5: the series clock starts here (round 1); endSeries measures the EXP duration bonus
       // across the whole series, not just its last round.
@@ -1041,6 +1054,8 @@ export class RoomServer {
     room.phase = 'playing'
     room.eliminated.clear() // a rematch is a clean slate: nobody is out before the first line clears
     room.disconnectedSeats.clear() // block G: the new match starts without stale penalty marks
+    room.aliveMsBySeat.clear() // block H: survival time and caused eliminations are per match
+    room.eliminationsCaused.clear() // block H
     this.clearReadyCheck(room) // the force-start window belongs to the lobby, not to the match
     this.matchStates.set(room.code, new MatchState(
       room.players.map((p) => p.id), seed, this.now, undefined, true, room.targeting,
@@ -1116,6 +1131,8 @@ export class RoomServer {
     room.phase = 'playing'
     room.betweenRounds = false
     room.eliminated.clear() // every round is a clean slate: all seats start alive
+    room.aliveMsBySeat.clear() // block H: survival time and caused eliminations are per-round
+    room.eliminationsCaused.clear() // block H (they roll into seriesScores at endRound)
     this.clearReadyCheck(room)
     room.round += 1
     for (const p of room.players) p.reportedLines = 0 // per-round counters feed the time-limit ranking
@@ -1202,6 +1219,14 @@ export class RoomServer {
       agg.attacksSent += state?.certifiedAttacksSent(p.id) ?? 0
       agg.attacksNullified += state?.certifiedAttacksNullified(p.id) ?? 0
       room.seriesStats.set(p.id, agg)
+      // Block H (§1.1, decision 3): this round's Match Score rolls into the series total — the
+      // verdict parts here are survival and caused eliminations; the win bonus comes once, in
+      // endSeries, for the series winner.
+      if (!room.eliminated.has(p.id) && room.matchStartAt !== null) {
+        room.aliveMsBySeat.set(p.id, (room.aliveMsBySeat.get(p.id) ?? 0) + (this.now() - room.matchStartAt))
+      }
+      const roundScore = this.composeMatchScore(state, p.id, room.aliveMsBySeat.get(p.id) ?? 0, room.eliminationsCaused.get(p.id) ?? 0, false)
+      room.seriesScores.set(p.id, (room.seriesScores.get(p.id) ?? 0) + roundScore)
     }
     const wins = this.seriesWinsMap(room)
     const lines = this.seriesLinesMap(room)
@@ -1256,6 +1281,11 @@ export class RoomServer {
     }
     const winner = this.seriesWinner(room)
     const results = this.seriesResults(room)
+    // Block H (§1, decision 3): the series score = the summed round scores + the win bonus for the
+    // series winner, once. Standings themselves stay wins/lines (block E3).
+    for (const r of results) {
+      r.score = (room.seriesScores.get(r.playerId) ?? 0) + (winner !== null && winner.id === r.playerId ? SCORE_WIN : 0)
+    }
     // Block E5: the bo4 series is rated as a whole (approved): one K=24 update per series, placement
     // = series standing, EXP once. Duration spans every round and break (seriesStartAt → now).
     const seriesDurationMs = room.seriesStartAt !== null ? this.now() - room.seriesStartAt : 0
@@ -1444,6 +1474,23 @@ export class RoomServer {
    * store wired (unit tests, rating disabled) the results pass through untouched. Called *before*
    * the match log so the JSONL carries the rating history too.
    */
+  /**
+   * Block H (§1.1/§1.2): one seat's Match Score — the certified replay parts (clears, perfect
+   * clears, nullified rows) plus the verdict parts (survival time, win bonus, caused eliminations).
+   * `isWinner` carries SCORE_WIN; bo4 passes false per round and adds the bonus once in endSeries.
+   */
+  private composeMatchScore(
+    state: MatchState | undefined, playerId: string, aliveMs: number,
+    eliminationsCaused: number, isWinner: boolean,
+  ): number {
+    return (state?.certifiedClearScore(playerId) ?? 0)
+      + SCORE_PERFECT_CLEAR * (state?.certifiedPerfectClears(playerId) ?? 0)
+      + SCORE_PER_NULLIFIED_ROW * (state?.certifiedAttacksNullified(playerId) ?? 0)
+      + Math.floor(Math.max(0, aliveMs) / 10_000) // clamp: exits during the countdown pay zero, never negative
+      + (isWinner ? SCORE_WIN : 0)
+      + SCORE_ELIM * eliminationsCaused
+  }
+
   private rateMatch(room: Room, results: MatchResult[], durationMs: number, statsById?: Map<string, ParticipantMatchStats>): void {
     if (!this.profileService || results.length === 0) return
     const profileById = new Map(room.players.map((p) => [p.id, p.profileId]))
@@ -1455,6 +1502,8 @@ export class RoomServer {
       perfectClears: statsById?.get(r.playerId)?.perfectClears ?? 0,
       attacksSent: statsById?.get(r.playerId)?.attacksSent ?? 0,
       attacksNullified: statsById?.get(r.playerId)?.attacksNullified ?? 0,
+      // Block H: the certified score rides into the profile for best_score (PLAN_BLOCK_H H3).
+      score: r.score,
       playerId: r.playerId,
       profileId: profileById.get(r.playerId),
       name: r.name,
@@ -1517,13 +1566,26 @@ export class RoomServer {
     } else {
       ordered = winner ? [winner, ...alive.filter((p) => p !== winner)] : [...alive]
     }
+    // Block H (§1.1): survivors bank the tail of their survival time, then every seat's Match
+    // Score is composed from the certified replay parts and the verdict parts.
+    for (const p of room.players) {
+      if (!room.eliminated.has(p.id) && room.matchStartAt !== null) {
+        room.aliveMsBySeat.set(p.id, (room.aliveMsBySeat.get(p.id) ?? 0) + (this.now() - room.matchStartAt))
+      }
+    }
+    const scoresById = new Map<string, number>()
+    for (const p of room.players) {
+      scoresById.set(p.id, this.composeMatchScore(
+        state, p.id, room.aliveMsBySeat.get(p.id) ?? 0,
+        room.eliminationsCaused.get(p.id) ?? 0, winner !== null && winner.id === p.id,
+      ))
+    }
     const results: MatchResult[] = ordered.map((p, i) => ({
       playerId: p.id,
       name: p.name,
       placement: i + 1,
-      // Lines are the server-certified clear counts from the replay (block D); score stays 0
-      // until a full engine replay certifies scoring — an honest zero beats a reported guess.
-      score: 0,
+      // Block H (§1): the score is the certified Match Score — replay parts + verdict parts.
+      score: scoresById.get(p.id) ?? 0,
       lines: state?.certifiedLines(p.id) ?? p.reportedLines,
     }))
     // Block E5: rate the match (heads-up/shortlist) before it rides to the log and the wire. The
@@ -1583,10 +1645,23 @@ export class RoomServer {
       }
     }
     room.eliminated.add(slot.id)
+    // Block H (§1.1): bank the survival time of the seat that is going out now; survivors bank
+    // their tail at the verdict (matchOver / endRound).
+    if (room.matchStartAt !== null) {
+      room.aliveMsBySeat.set(slot.id, (room.aliveMsBySeat.get(slot.id) ?? 0) + (this.now() - room.matchStartAt))
+    }
     // Block G: losing the connection (grace-expired drop, or a reload that cost the seat its
     // board) marks the seat for the P5 early-exit penalty at rating time. Voluntary exits,
     // surrenders, topouts and anticheat forfeits do NOT mark (owner decision 1, PLAN_BLOCK_G).
     if (reason === 'disconnect' || reason === 'reload') room.disconnectedSeats.add(slot.id)
+    // Block H (§1.1, decision 2): a top-out caused by garbage credits +20 to the last attacker
+    // behind the victim's queue. Surrenders, forfeits and anticheat losses attribute nobody.
+    if (reason === 'topout' && state) {
+      const attacker = state.lastGarbageAttacker(slot.id)
+      if (attacker && attacker !== slot.id && !room.eliminated.has(attacker)) {
+        room.eliminationsCaused.set(attacker, (room.eliminationsCaused.get(attacker) ?? 0) + 1)
+      }
+    }
     this.matchLog.event(room.code, 'player_eliminated', slot.id, {
       seat: slot.playerIndex,
       name: slot.name,
@@ -1625,6 +1700,9 @@ export class RoomServer {
     // Block E4: the match clock is reset with the room.
     room.matchStartAt = null
     room.matchLimitSec = null
+    room.aliveMsBySeat.clear() // block H: a rematch is a clean slate for the score inputs too
+    room.eliminationsCaused.clear() // block H
+    room.seriesScores.clear() // block H
     // Block E5: a rematch is a fresh series — the series clock resets with it.
     room.seriesStartAt = null
     if (room.breakTimer) {
@@ -1892,6 +1970,9 @@ export class RoomServer {
       round: 0,
       seriesWins: new Map(),
       seriesLines: new Map(),
+      aliveMsBySeat: new Map(),
+      eliminationsCaused: new Map(),
+      seriesScores: new Map(),
       betweenRounds: false,
       breakTimer: null,
       spectators: new Set(),

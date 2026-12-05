@@ -2,7 +2,7 @@
 // combo multipliers with ceil, perfect-clear bonus + immunity, counteract, the per-player
 // garbage cap, and the anti-desync verification (bag identity incl. hold, bounds, support,
 // honest clear counts, strict step order).
-import { PieceFactoryProvider, GAME_CONFIG, type TargetingMode } from '@neon-tetris/shared'
+import { PieceFactoryProvider, GAME_CONFIG, CLEAR_SCORES, type TargetingMode } from '@neon-tetris/shared'
 import { MatchState } from '../../src/services/matchState'
 
 const W = GAME_CONFIG.boardWidth
@@ -386,6 +386,98 @@ describe('block G: certified per-player counters', () => {
     expect(state.certifiedPerfectClears('ghost')).toBeNull()
     expect(state.certifiedAttacksSent('ghost')).toBeNull()
     expect(state.certifiedAttacksNullified('ghost')).toBeNull()
+  })
+})
+
+// Block H (docs/PLAN_BLOCK_H.md): the §1.1 clear points are certified per seat by the replay
+// (clearScore 1/3/6/12), and the ElimBonus attribution — the last attacker behind the garbage
+// that reached the victim's queue (both the deferred-fire and the 'all' paths).
+describe('block H: clear score and elimination attribution', () => {
+  /** A tetris board: four near-full rows (column 9 empty), a vertical I at x=7 (=column 9)
+   *  completes them — a 4-line clear with a survivor above (not a perfect clear). */
+  function tetrisBoard(): number[][] {
+    const grid = fillBottomRows(emptyGrid(), 4, 9)
+    grid[15][0] = 1
+    return grid
+  }
+
+  test('the §1.1 constants are the approved table', () => {
+    expect(CLEAR_SCORES).toEqual([0, 1, 3, 6, 12])
+  })
+
+  test('clearScore accumulates 1/3/6/12 across locks', () => {
+    const state = makeState()
+    expect(state.certifiedClearScore('A')).toBe(0)
+    // 1 line: the bottom row is near-full (cols 0-7), the O completes it at cols 8-9.
+    state.debugInjectBoard('A', fillBottomRows(emptyGrid(), 1, 8))
+    expect(state.applyLock('A', lock(1, 'O', 8, 18, 0, 1)).accepted).toBe(true)
+    expect(state.certifiedClearScore('A')).toBe(1)
+    // 2 lines: rows 18-19 near-full (col 9 empty), the vertical I closes both.
+    state.debugInjectBoard('A', fillBottomRows(emptyGrid(), 2, 9))
+    expect(state.applyLock('A', lock(2, 'I', 7, 16, 1, 2)).accepted).toBe(true)
+    expect(state.certifiedClearScore('A')).toBe(1 + 3)
+    // 3 lines.
+    state.debugInjectBoard('A', fillBottomRows(emptyGrid(), 3, 9))
+    expect(state.applyLock('A', lock(3, 'I', 7, 16, 1, 3)).accepted).toBe(true)
+    expect(state.certifiedClearScore('A')).toBe(1 + 3 + 6)
+    // 4 lines (the tetris board with a survivor — a clear, not a PC).
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(4, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    expect(state.certifiedClearScore('A')).toBe(1 + 3 + 6 + 12)
+    expect(state.certifiedClearScore('B')).toBe(0)
+  })
+
+  test('a deferred attack attributes its victim once it fires', () => {
+    const state = makeState(false, 12345, 'top')
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    expect(state.lastGarbageAttacker('B')).toBeNull() // nothing fired yet
+    clock = 1900
+    expect(state.resolveDueAttacks(1900).resolved).toHaveLength(1)
+    expect(state.lastGarbageAttacker('B')).toBe('A')
+  })
+
+  test('the all branch attributes immediately at lock time', () => {
+    const state = makeState() // targeting 'all'
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    expect(state.lastGarbageAttacker('B')).toBe('A')
+    expect(state.lastGarbageAttacker('A')).toBeNull()
+  })
+
+  test('the last attacker behind the garbage wins the attribution', () => {
+    const state = new MatchState(['A', 'B', 'C'], 12345, now, fixedRng, false, 'all')
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true) // A -> B, C
+    state.debugInjectBoard('C', tetrisBoard())
+    expect(state.applyLock('C', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true) // C -> A, B (steps are per-seat)
+    expect(state.lastGarbageAttacker('B')).toBe('C') // C's rows landed after A's
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(2, 'I', 7, 16, 1, 4)).accepted).toBe(true) // A -> B, C again
+    expect(state.lastGarbageAttacker('B')).toBe('A') // the last one wins
+    expect(state.lastGarbageAttacker('A')).toBe('C')
+  })
+
+  test('no garbage means no attribution — even after a clearless lock', () => {
+    const state = makeState()
+    expect(state.lastGarbageAttacker('A')).toBeNull()
+    expect(state.lastGarbageAttacker('B')).toBeNull()
+    expect(state.applyLock('A', lock(1, 'O', 0, 18, 0, 0)).accepted).toBe(true) // clears nothing
+    expect(state.lastGarbageAttacker('B')).toBeNull()
+  })
+
+  test('eliminating the victim does not erase its attribution (the verdict still reads it)', () => {
+    const state = makeState()
+    state.debugInjectBoard('A', tetrisBoard())
+    expect(state.applyLock('A', lock(1, 'I', 7, 16, 1, 4)).accepted).toBe(true)
+    state.eliminatePlayer('B')
+    expect(state.lastGarbageAttacker('B')).toBe('A')
+  })
+
+  test('unknown seats read as null, not a crash', () => {
+    const state = makeState()
+    expect(state.certifiedClearScore('nobody')).toBeNull()
+    expect(state.lastGarbageAttacker('nobody')).toBeNull()
   })
 })
 
