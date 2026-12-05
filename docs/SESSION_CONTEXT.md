@@ -4,8 +4,9 @@
 
 **Проект:** Neon Tetris — Vue 3 + Pinia + Express + TypeScript; monorepo на npm workspaces
 (`shared` = `@neon-tetris/shared`, `frontend`, `backend`).
-**Ветка:** `main`, синхронизирована с `origin/main` (`https://github.com/dvdrelin/tetris.git`),
-рабочее дерево чистое.
+**Ветки:** `develop` — интеграционная (вся работа ведётся в ветках `dev/{имя}` от неё);
+`main` — только релизы/прод; репозиторий `https://github.com/dvdrelin/tetris.git`.
+Регламент ветвления/сливов/релизов — `docs/WORKFLOW.md` (введён 2026-12-05).
 **HEAD:** `f0791c8` (2026-11-02) — «Раунд лог v3 часть 2 (приватность, хол-зеркало, диагноз) и
 деплой-рекорды до 2.26.11.c9eea9f».
 **Состояние:** мультиплеерный MVP завершён и выпущен (блоки A–D + D6 + восемь отладочных раундов;
@@ -117,6 +118,7 @@ v1.3, ROTATION_SYSTEM_REFERENCE, AUDIT_REPORT §12.4 п.9, errors.md, MP_RECON, 
 
 ### Известные файлы
 - `docs/PLAN.md` — главный план (фазы 1–5 + деплой-контур), v1.6
+- `docs/WORKFLOW.md` — **регламент разработки**: ветвление dev/* от develop, сливы, релизы
 - `docs/PHASE1_FIXES.md` — завершено (история)
 - `docs/PHASE2_ARCHITECTURE.md` — v1.4, завершено (история)
 - `docs/PHASE3_MULTIPLAYER.md` — v1.3, MVP завершён

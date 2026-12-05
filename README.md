@@ -46,6 +46,13 @@ npm run dev          # shared (tsc -w) + frontend (:3001) + backend (:3000)
 npm run build        # shared (tsc) + backend (tsc) + frontend (vue-tsc + vite build → frontend/dist)
 ```
 
+## 🌿 Ветвление (регламент)
+
+Вся работа ведётся в отдельных ветках **`dev/{имя-на-английском}`**, ответвленных от
+**`develop`**; прямых коммитов в `develop` и `main` нет. `main` содержит только релизы/прод.
+Полный регламент (именование, сливы с сохранением линейной истории, версии и теги) —
+[docs/WORKFLOW.md](docs/WORKFLOW.md).
+
 ## 🐳 Деплой с Docker
 
 ### Docker Compose (с HTTPS)
@@ -126,6 +133,7 @@ tetris/
 | Документ | Описание | Статус |
 |----------|----------|--------|
 | [PLAN.md](docs/PLAN.md) | **Главный план** — фазы 1–5 + деплой-контур | v1.6 |
+| [WORKFLOW.md](docs/WORKFLOW.md) | **Регламент разработки** — ветвление dev/* от develop, сливы, релизы | действует |
 | [PHASE1_FIXES.md](docs/PHASE1_FIXES.md) | **Фаза 1: Исправление багов** — Game Over, score, menu, leaderboard | ✅ Завершено (история) |
 | [PHASE2_ARCHITECTURE.md](docs/PHASE2_ARCHITECTURE.md) | **Фаза 2: Архитектура + Тесты** — SRP, render loop fix | ✅ Завершено (история) |
 | [PHASE3_MULTIPLAYER.md](docs/PHASE3_MULTIPLAYER.md) | **Фаза 3: Мультиплеер** — MVP-скоуп, протокол, flow | ✅ Завершено (MVP) |
