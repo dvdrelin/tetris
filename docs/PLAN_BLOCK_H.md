@@ -69,7 +69,7 @@
 - `globalStep` в `piece_lock` — счётчик на место (не на матч): в тестах каждый сид стартует с шага 1.
 - Атрибуция пишется в момент пуша в `victim.pending` (оба пути: resolveDueAttacks и 'all'); капп-обрезка (n≤0) атрибуцию не обновляет — недоставленная атака не «причина».
 
-### H2 — вердикт: aliveMs + eliminationsCaused + скор в MatchResult — ~130 строк + ~10 тестов
+### H2 — вердикт: aliveMs + eliminationsCaused + скор в MatchResult — ~130 строк + ~10 тестов ✅ (2026-12-05)
 
 - `Room` += `aliveMsBySeat: Map<string, number>`, `eliminationsCaused: Map<string, number>`,
   `seriesScores: Map<string, number>` (bo4); init в ДВУХ местах создания комнаты (~389, ~1854).
@@ -91,6 +91,13 @@
   сумма раундов + 50 победителю серии один раз; heads_up forfeit — 50 победителю; score в
   `match_over` на wire.
 - Гейты: backend jest, `tsc --noEmit`.
+
+**Решения по ходу H2 (для ревью):**
+- **Клэмп survival**: выходы во время обратного отсчёта дают `now - matchStartAt < 0`; `floor(-0.2) = -1` — скор становился бы отрицательным. В `composeMatchScore` добавлен `Math.max(0, aliveMs)` (нашёл тест «bare surrenders»: 49 вместо 50).
+- Расчёт скоров вынесен **до** конструктора `results` в matchOver (иначе TDZ по `scoresById`).
+- bo4: `aliveMsBySeat`/`eliminationsCaused` чистятся в `startRound` (по-раундовые), копятся в `seriesScores` в `endRound`; WinBonus один раз в `endSeries` (пост-обработка `seriesResults`, сама функция не тронута — её `score: 0` перекрывается).
+- Тест проводки ElimBonus использует private-касты (`(server as any).matchStates`, `lastAttackerByVictim`) — первый такой прецедент в roomServer.test; сам механизм атрибуции покрыт в H1 (matchState.test).
+- heads_up forfeit: брошенное место не вызывается через `eliminateSeat` (другая ветка finalizeDisconnect) — хвост survival получает в matchOver как «не выбывшее»; скор 0 при обратном отсчёте — корректно.
 
 ### H3 — `best_score` в профиле — ~50 строк + ~6 тестов
 
