@@ -11,8 +11,10 @@
 - **Комбо-система** — множитель за последовательные очистки
 - **Таблица рекордов** — сохранение лучших результатов на сервере
 - **Канонические SRS wall kicks** — 8 направленных пар 90°-поворотов + 180°, отдельные таблицы для I и JLSTZ
-- **Мультиплеер (MVP, выпущен)** — комнаты по коду, 1v1 heads-up с garbage-атаками,
-  серверный реплей проверяет каждый лок, логи матчей и офлайн-реплей
+- **Мультиплеер (выпущен)** — комнаты по коду, матчмейкинг-очередь,
+  лиги heads-up (1v1), shortlist (FFA до 4) и bo4-серии; garbage-атаки, зрители,
+  реконнект/rejoin; рейтинг ELO с профилями и Match Score; AFK-детект; серверный реплей проверяет каждый лок,
+  логи матчей и офлайн-реплей
 - **Мобильное управление** — тач-панель кнопок, тот же путь ввода, что у клавиатуры
 
 > **Ввод:** клавиатура (слушатели `keydown`/`keyup` в `GameView.vue` → `InputController`
@@ -102,7 +104,7 @@ PM2 в скрипте больше нет — этого контура на с�
 ```
 tetris/
 ├── shared/src/               # @neon-tetris/shared — общая доменная логика (workspace-пакет)
-│   ├── domain/               #   types, board, pieces (SRS-матрицы), player-name
+│   ├── domain/               #   types, board, pieces (SRS-матрицы), player-name, matchScore (Match Score — блок H)
 │   ├── engine/               #   game-engine.ts (GameEngine, SRS-кики), seed-PRNG
 │   ├── cqrs/                 #   commands, queries
 │   ├── input/                #   input-actions (KEY_MAP), repeat-controller (DAS/ARR), touch
@@ -110,19 +112,21 @@ tetris/
 │   └── config/               #   game-config, control-hints
 ├── frontend/src/             # Vue 3 + Pinia + TypeScript
 │   ├── components/           # MenuView, GameView, GameBoard, HudView, LeaderboardView,
-│   │                         # RoomView, MultiplayerGameView, TouchControls
+│   │                         # RoomView, LobbyView, MultiplayerGameView, SpectatorView, TouchControls
 │   ├── engine/               # renderer.ts (canvas-рендер по DTO из стора)
 │   └── stores/               # gameStore, leaderboardStore, multiplayerStore
 ├── backend/src/              # Express + ws
 │   ├── servers/              # roomServer.ts — MP-комнаты (пришёл на смену удалённого GameServer)
-│   ├── routes/               # gameRouter, healthRouter, mpLogRouter (GET /api/mp/matches)
-│   ├── services/             # scoreService, matchState (серверный реплей), matchLog (JSONL)
+│   ├── routes/               # gameRouter, healthRouter, mpLogRouter (/api/mp/matches — под токеном),
+│   │                         # mpRoomsRouter (/api/mp/rooms), mpProfileRouter (/api/mp/profile)
+│   ├── services/             # scoreService, matchState (серверный реплей), matchLog (JSONL),
+│   │                         # profileService (профили + рейтинг ELO), matchmaker (очередь)
 │   ├── tools/                # mpReplay.ts — офлайн-реплей логов матчей
 │   └── config/               # mpConfig (лимиты/тайминги), mpBalance (зеркало 02_GAME_CONFIG.json)
 ├── scripts/                  # app-version.cjs (формат версии), mp-logs.mjs (чтение логов MP)
 ├── tests/                    # E2E тесты (Playwright)
 ├── frontend/tests/, backend/tests/   # Unit тесты (Jest)
-├── design.game/              # дизайн-доки: GDD, конфиг, диаграммы, зрители, рейтинг, deep-dive
+├── design.game/              # дизайн-доки: GDD, конфиг, диаграммы, зрители (04), рейтинг (05), deep-dive (06), AFK (07)
 ├── nginx-proxy/              # Nginx proxy + Let's Encrypt
 ├── docs/                     # Документация
 └── app.js                    # legacy-версия игры: НЕ подключается к frontend/index.html и не участвует в сборке
@@ -145,7 +149,7 @@ tetris/
 | [errors.md](docs/errors.md) | **Реестр ошибок** A–I со статусами «исправлено» | перепроверен аудитом |
 | [AUDIT_REPORT.md](docs/AUDIT_REPORT.md) | **Аудит**: противоречия доков ↔ кода, регрессия вращения, P0–P3 и замеры | история (§1–§10 — до починки; §12.4 обновлён) |
 | [SESSION_CONTEXT.md](docs/SESSION_CONTEXT.md) | **Контекст сессии** — полное состояние проекта и журнал раундов | актуально |
-| [design.game/README.md](design.game/README.md) | Дизайн-доки: GDD, балансный конфиг, диаграммы, зрители (04), рейтинг (05), deep-dive (06) | дизайн-база + статус реализации |
+| [design.game/README.md](design.game/README.md) | Дизайн-доки: GDD, балансный конфиг, диаграммы, зрители (04), рейтинг (05), deep-dive (06), AFK-детект (07) | дизайн-база + статус реализации |
 
 ## 🧪 Тестирование
 
@@ -156,15 +160,16 @@ npm run mp:logs         # чтение логов MP-матчей с серве�
 npm run mp:replay -- <файл> [--diagnose]   # офлайн-реплей лога матча
 ```
 
-**Результаты (финальный раунд «лог v3 ч.2», коммит `c9eea9f`, 2026-11-02 — журнал в
-`docs/SESSION_CONTEXT.md`):**
-- Frontend unit: **276 тестов** (движок, board, pieces, renderer, rotation-geometry/-kicks, seeded bag,
-  garbage, mechanics, input, multiplayerStore, protocol, UI)
-- Backend unit: **126 тестов** (scoreService, gameRouter, health, rateLimit, roomServer, matchState,
-  matchLog, mpResync, mpConnTest, mpLockShape, sharedEngine, mpMatchIntegration)
-- E2E (Playwright): **59 тестов** в 13 файлах (game flow, keyboard, пауза/рестарт, leaderboard +
+**Результаты (актуально на 2026-12-05, develop @ `06e91c2`):**
+- Frontend unit: **310 тестов** (движок, board, pieces, renderer, rotation-geometry/-kicks, seeded bag,
+  garbage, mechanics, input, multiplayerStore, protocol, UI, профиль/лобби)
+- Backend unit: **273 теста** в 18 suitах (scoreService, gameRouter, health, rateLimit, roomServer —
+  grace/reconnect, рейтинг и AFK-детект, matchState, matchLog, mpResync, mpConnTest, mpLockShape,
+  sharedEngine, gameConfigSchema, mpMatchIntegration)
+- E2E (Playwright): **67 тестов** в 18 файлах (game flow, keyboard, пауза/рестарт, leaderboard +
   деградация, health, меню-раскладка на 6 разрешениях, touch, имя игрока, rate-limit,
-  MP-комната на двух браузерных контекстах, причина смерти в хардкоре, UI-обратная связь)
+  MP-комната, shortlist, bo4-серия, матчмейкинг, наблюдатель, лобби, причина смерти в хардкоре,
+  UI-обратная связь)
 
 ## 🔒 Зависимости
 
@@ -193,11 +198,16 @@ npm run mp:replay -- <файл> [--diagnose]   # офлайн-реплей ло�
 - **SOLID** — каждая ответственность в отдельном классе
 - **Pinia** — state management (gameStore, leaderboardStore, multiplayerStore)
 - **REST API**: `/api/score`, `/api/scores`, `/api/leaderboard`, `/api/player/:name`,
-  `/api/health`, `/api/mp/matches` (под `MP_ADMIN_TOKEN`)
-- **Мультиплеер (MVP, выпущен 2026-11-02)**: комнаты по коду через один WS-эндпоинт `/ws`
+  `/api/health`, `/api/mp/rooms` (публичный список комнат), `/api/mp/profile` (свой профиль),
+  `/api/mp/matches` (под `MP_ADMIN_TOKEN`)
+- **Мультиплеер (выпущен 2026-11-02, развивается)**: комнаты по коду через один WS-эндпоинт `/ws`
   (`backend/src/servers/roomServer.ts`, lifecycle `lobby→playing→over`, grace/rejoin-токены),
-  типизированный протокол в `shared/src/net/protocol.ts`, клиент — `frontend/src/stores/multiplayerStore.ts`.
+  лиги heads-up/shortlist/bo4, матчмейкинг-очередь с подтверждением (`services/matchmaker.ts`), зрители,
+  AFK-детект простоя; по итогам матча — рейтинг ELO и Match Score (`services/profileService.ts`,
+  `shared/src/domain/matchScore.ts`).
+  Типизированный протокол в `shared/src/net/protocol.ts`, клиент — `frontend/src/stores/multiplayerStore.ts`.
   Сервер ведёт реплей каждого матча (`services/matchState.ts`): каждый `piece_lock` проверяется
   полностью, нарушение → `invalid_move` + forfeit; мягкий ресинхрон пропущенных шагов; логи матчей
   — JSONL (`services/matchLog.ts`) с диагностикой и приватностью живого матча.
-  Механика сети: `docs/MP_NETWORK.md`; решения и журнал реализации: `docs/MP_RECON.md`
+  Механика сети: `docs/MP_NETWORK.md`; решения и журнал реализации: `docs/MP_RECON.md`; дизайн
+  рейтинга/профилей/AFK: `design.game/05_RATING_ELO_SYSTEM.md`, `design.game/07_AFK_DETECTION.md`
