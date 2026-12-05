@@ -11,7 +11,7 @@ import {
   PieceType, PIECE_SHAPES, buildPiece, BoardManager, GameEngine,
   GarbageAppliedPayload, OpponentDroppedPayload, SurrenderPayload, ConnTestAckPayload,
   RoomListItem, LeagueType, TargetingMode, loadProfileId, EliminationReason, TierId,
-  RoundOverPayload, BreakStartPayload, RoomSeriesState,
+  RoundOverPayload, BreakStartPayload, RoomSeriesState, QueueStatusPayload, MatchFoundPayload,
 } from '@neon-tetris/shared'
 import { GameMode, GameOverReason } from '@neon-tetris/shared/domain/types'
 import { AnyCommand, CommandType } from '@neon-tetris/shared/cqrs/commands'
@@ -205,6 +205,20 @@ export const useMultiplayerStore = defineStore('multiplayer', () => {
   // Block E5: this player's profile (tier/level/MMR), fetched for the lobby badge. Null before the
   // first fetch or for a player who has never been rated (the UI then shows the starting values).
   const myProfile = ref<MyProfileView | null>(null)
+  // ====== block F: matchmaking (05_RATING §4) ======
+  /**
+   * The state of this socket's queue slot: null while not searching, `{state:'queued',waitedSec}`
+   * while searching, `{state:'found',...}` once the scan formed a match (the popup takes over).
+   */
+  const queueState = ref<QueueStatusPayload | null>(null)
+  /** The pre-match popup payload (§4.2): player cards with MMR + the confirmation window. */
+  const matchFound = ref<MatchFoundPayload | null>(null)
+  /** We confirmed the found match — the popup waits for the others (and the RoomCreated). */
+  const matchConfirmed = ref(false)
+  /** Local confirmation countdown in whole seconds (§4.2 «Подтверждение Ns»); 0 = lapsed. */
+  const confirmLeft = ref(0)
+  /** Whole seconds the local ticker added since the server's last `waitedSec`. */
+  const queueElapsedSec = ref(0)
 
   // ====== non-reactive machinery ======
   let ws: WebSocket | null = null
@@ -293,6 +307,9 @@ let rejectedSteps = new Set<number>()
 
     ws.onclose = () => {
       connected.value = false
+      // Block F: a dropped socket is out of the queue and out of any pending match (the server
+      // removes both) — keep the local search state honest instead of spinning «ищем…» forever.
+      clearMatchState()
       if (connTestRunning.value) finishConnTest() // every unanswered frame is now a loss
       if (pingTimer) {
         clearInterval(pingTimer)
@@ -326,6 +343,8 @@ let rejectedSteps = new Set<number>()
     }
     switch (msg.type) {
       case ServerMsgType.RoomCreated: {
+        // Block F: a seated match replaces the search/popup — the ordinary room flow takes over.
+        clearMatchState()
         room.value = msg.payload.room
         myId.value = msg.payload.playerId
         lostRoomCode.value = null
@@ -468,6 +487,28 @@ let rejectedSteps = new Set<number>()
           : null
         break
       }
+      case ServerMsgType.QueueStatus: {
+        // Block F (§4): the state of this socket's queue slot. `found` is immediately followed by
+        // match_found (the popup takes over); a requeue after a collapsed match brings us back to
+        // `queued` with the server's waited seconds — the local ticker restarts from them.
+        queueState.value = msg.payload
+        if (msg.payload.state === 'queued') {
+          matchFound.value = null
+          matchConfirmed.value = false
+          stopConfirmCountdown()
+          startQueueTimer()
+        } else {
+          stopQueueTimer()
+        }
+        break
+      }
+      case ServerMsgType.MatchFound:
+        // Block F (§4.2): the pre-match popup — player cards with MMR + the confirm countdown.
+        matchFound.value = msg.payload
+        matchConfirmed.value = false
+        stopQueueTimer()
+        startConfirmCountdown(msg.payload.confirmSec)
+        break
       case ServerMsgType.Pong:
         if (typeof msg.payload.serverTs === 'number') clockOffset = msg.payload.serverTs - Date.now()
         if (pingSentAt) appRttMs = Date.now() - pingSentAt
@@ -645,6 +686,109 @@ let rejectedSteps = new Set<number>()
     send({ type: ClientMsgType.ForceStart })
   }
 
+  // ====== block F: matchmaking actions (05_RATING §4) ======
+
+  let queueTimer: ReturnType<typeof setInterval> | null = null
+  let confirmTimer: ReturnType<typeof setInterval> | null = null
+
+  function stopQueueTimer(): void {
+    if (queueTimer) {
+      clearInterval(queueTimer)
+      queueTimer = null
+    }
+  }
+
+  function stopConfirmCountdown(): void {
+    if (confirmTimer) {
+      clearInterval(confirmTimer)
+      confirmTimer = null
+    }
+  }
+
+  /** The «ищем… Ns» ticker: one whole second per second, from the server's waitedSec. */
+  function startQueueTimer(): void {
+    stopQueueTimer()
+    queueElapsedSec.value = 0
+    queueTimer = setInterval(() => {
+      queueElapsedSec.value += 1
+    }, 1000)
+  }
+
+  /**
+   * The pre-match confirmation countdown (§4.2). When it lapses without our confirmation the
+   * server has already collapsed the match and sends no word for it — the state resets locally.
+   * A confirmed seat is spared: its RoomCreated is on the way and clears everything anyway.
+   */
+  function startConfirmCountdown(sec: number): void {
+    stopConfirmCountdown()
+    confirmLeft.value = Math.max(0, Math.floor(sec))
+    confirmTimer = setInterval(() => {
+      confirmLeft.value -= 1
+      if (confirmLeft.value > 0) return
+      stopConfirmCountdown()
+      if (!matchConfirmed.value) clearMatchState()
+    }, 1000)
+  }
+
+  /**
+   * Block F: reset the whole search/popup state without a wire message — the server side is
+   * already gone (socket closed, match collapsed, seat taken).
+   */
+  function clearMatchState(): void {
+    queueState.value = null
+    matchFound.value = null
+    matchConfirmed.value = false
+    stopQueueTimer()
+    stopConfirmCountdown()
+    queueElapsedSec.value = 0
+    confirmLeft.value = 0
+  }
+
+  /**
+   * Block F (§4): enter the matchmaking queue of a league. The profileId rides along (the server
+   * admits only profiled clients and reads MMR/RD from its store, never from the wire); the lobby
+   * shows «ищем… Ns» until the server answers with queue_status / match_found.
+   */
+  function joinQueue(name: string, league: LeagueType, targeting?: TargetingMode): void {
+    if (queueState.value || matchFound.value) return // already searching (the button hides anyway)
+    clearMatchState()
+    send({
+      type: ClientMsgType.QueueJoin,
+      payload: {
+        league,
+        name,
+        profileId: loadProfileId(),
+        client: clientInfo(),
+        ...(targeting ? { targeting } : {}),
+      },
+    })
+    queueState.value = { state: 'queued', waitedSec: 0 }
+    startQueueTimer()
+  }
+
+  /** Block F: cancel the search — out of the queue, the status strip disappears. */
+  function leaveQueue(): void {
+    send({ type: ClientMsgType.QueueLeave })
+    clearMatchState()
+  }
+
+  /** Block F (§4.2): confirm the found match. The popup stays until the room seats us. */
+  function confirmMatch(): void {
+    if (!matchFound.value || matchConfirmed.value) return
+    send({ type: ClientMsgType.QueueConfirm })
+    matchConfirmed.value = true
+  }
+
+  /** Block F (§4.2): decline — the server drops us from the search and requeues the rest. */
+  function declineMatch(): void {
+    if (!matchFound.value) return
+    send({ type: ClientMsgType.QueueDecline })
+    clearMatchState()
+  }
+
+  /** Block F: «ищем… Ns» — the server's waited seconds plus the local ticker since the ack. */
+  const queueWaitedSec = computed(() => (queueState.value?.waitedSec ?? 0) + queueElapsedSec.value)
+
   // ====== lobby list (block E): REST polling — browsing needs no room connection ======
 
   async function loadRooms(league?: LeagueType): Promise<void> {
@@ -733,6 +877,8 @@ let rejectedSteps = new Set<number>()
     if (ws) ws.close()
     ws = null
     connected.value = false
+    // Block F: an intentional leave ends the search too (the server drops the queue entry on close).
+    clearMatchState()
   }
 
   // ====== match: local seeded engine + shadow boards ======
@@ -1042,6 +1188,8 @@ let rejectedSteps = new Set<number>()
     seriesState, roundOverInfo, breakInfo,
     roomList, lobbyError, loadRooms, startLobbyPolling, stopLobbyPolling,
     myProfile, fetchProfile,
+    queueState, matchFound, matchConfirmed, confirmLeft, queueWaitedSec,
+    joinQueue, leaveQueue, confirmMatch, declineMatch,
     me, inMatch, serverNow,
     spectatorMode,
     ensureConnected, createRoom, joinRoom, spectateRoom, setReady, forceStart, sendChat, sendFastPhrase, lastPhrase, surrender, leaveRoom, disconnect,

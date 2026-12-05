@@ -1,6 +1,6 @@
 # План блока F — Матчмейкинг (утверждён владельцем 2026-12-05)
 
-> Статус: **в работе** (ветка `dev/block-f`). F1 ✅, F2 ✅ 2026-12-05; далее F3–F4.
+> Статус: **в работе** (ветка `dev/block-f`). F1 ✅, F2 ✅, F3 ✅ 2026-12-05; далее F4.
 > Спецификация: `design.game/05_RATING_ELO_SYSTEM.md` §4 (строки ~165–227).
 > База: `dev/block-e` (PR #2 → develop на ревью; **ветку dev/block-e не трогать до мерджа**).
 > После мерджа PR #2 — база F становится `develop` (rebase/retarget).
@@ -77,6 +77,19 @@
   pre-match popup по §4.2: карточки игроков с MMR, обратный отсчёт confirmSec, [Готов]/[Отменить].
   testids: `lobby-quick-match`, `queue-status`, `queue-cancel`, `match-found`, `match-confirm`, `match-decline`.
 - После confirm → сервер сажает в комнату → обычный поток RoomCreated/RoomSnapshot → view комнаты.
+
+  **Статус: ✅ 2026-12-05.** multiplayerStore: refs `queueState`/`matchFound`/`matchConfirmed`/
+  `confirmLeft`, computed `queueWaitedSec`, actions `joinQueue/leaveQueue/confirmMatch/declineMatch`,
+  обработчики `queue_status`/`match_found` в `handleServerMessage` (шов `__handleServerMessage`),
+  `clearMatchState()` при RoomCreated/обрыве сокета/disconnect/отказе. LobbyView: кнопка
+  «🎯 Найти матч» (активная лига), статус «Ищем матч… Ns» + отмена, попап §4.2 (карточки игроков
+  с MMR, обратный отсчёт, [Готов]/[Отменить]); testids по плану: `lobby-quick-match`,
+  `queue-status`, `queue-cancel`, `match-found`, `match-confirm`, `match-decline`.
+  Тесты: +9 в multiplayerStore.test.ts (frontend 310 = 301+9; backend 223 без изменений;
+  tsc/vue-tsc/build/playwright 65 — зелёные).
+  **Решение по ходу:** локальный отсчёт подтверждения живёт в сторе и при истечении (без
+  confirm) сбрасывает состояние сам — сервер при таймауте молчит, а «залипший» попап был бы
+  тупиком; подтвердившийся спасён (за него прослеживает RoomCreated).
 
 ### F4 — E2E + доки — ~150 строк
 - E2E (tests/e2e/): два браузера → очередь heads_up → match_found → оба confirmed → game_start
