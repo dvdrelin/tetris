@@ -26,6 +26,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.63.0",
+    "ajv": "^8.20.0",
     "npm-run-all": "^4.1.1",
     "typescript": "^5.9.3"
   }

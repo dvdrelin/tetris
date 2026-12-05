@@ -1,0 +1,198 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://neon-tetris/schemas/game-config-v1.json",
+  "title": "Neon Tetris game configuration",
+  "description": "JSON Schema (draft-07) для design.game/02_GAME_CONFIG.json — дизайн-источника балансных чисел MP-матча. Валидируется тестом backend/tests/unit/gameConfigSchema.test.ts; рантайм использует зеркало backend/src/config/mpBalance.ts (тест-зеркало сверяет числа). PLAN_BLOCK_P9A: закрытые объекты — additionalProperties:false (опечатка в балансном числе должна падать на тесте, а не молча игнорироваться).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "attack", "perfect_clear", "match", "randomizer", "chat", "anticheat", "garbage_visual"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "description": { "type": "string" },
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+
+    "attack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base_lines", "combo_multiplier", "combo_cap", "rounding", "queue_delay_ms", "garbage_counteract_ratio", "garbage_counteract_stack", "per_player_garbage_cap", "targeting_modes"],
+      "properties": {
+        "base_lines": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["single", "double", "triple", "tetris", "perfect_clear"],
+          "properties": {
+            "single": { "type": "integer", "minimum": 0 },
+            "double": { "type": "integer", "minimum": 0 },
+            "triple": { "type": "integer", "minimum": 0 },
+            "tetris": { "type": "integer", "minimum": 0 },
+            "perfect_clear": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "combo_multiplier": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["1", "2", "3", "4+"],
+          "patternProperties": {
+            "^[0-9]+\\+?$": { "type": "number", "minimum": 1 }
+          }
+        },
+        "combo_cap": { "type": "number", "minimum": 1, "maximum": 10 },
+        "rounding": { "type": "string", "enum": ["ceil", "floor", "ceil_floor", "none"] },
+        "queue_delay_ms": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["single", "double", "triple", "tetris", "perfect_clear"],
+          "properties": {
+            "single": { "type": "integer", "minimum": 0 },
+            "double": { "type": "integer", "minimum": 0 },
+            "triple": { "type": "integer", "minimum": 0 },
+            "tetris": { "type": "integer", "minimum": 0 },
+            "perfect_clear": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "garbage_counteract_ratio": { "type": "number", "minimum": 0, "maximum": 2 },
+        "garbage_counteract_stack": { "type": "boolean" },
+        "per_player_garbage_cap": { "type": "integer", "minimum": 5, "maximum": 100 },
+        "targeting_modes": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["top", "all", "random"] },
+          "uniqueItems": true,
+          "minItems": 1
+        }
+      }
+    },
+
+    "perfect_clear": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["immunity_duration_ms", "reward_lines_sent", "reward_score_perfect", "clean_slate_buff"],
+      "properties": {
+        "immunity_duration_ms": { "type": "integer", "minimum": 0 },
+        "reward_lines_sent": { "type": "integer", "minimum": 0 },
+        "reward_score_perfect": { "type": "integer", "minimum": 0 },
+        "clean_slate_buff": { "type": "boolean" }
+      }
+    },
+
+    "match": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ready_check_timeout_sec", "leader_recalculation_interval_ms", "max_players", "min_players_shortlist", "min_players_1v1", "min_players_bo4", "max_players_bo4", "heads_up", "shortlist", "bo4"],
+      "properties": {
+        "ready_check_timeout_sec": { "type": "integer", "minimum": 0 },
+        "leader_recalculation_interval_ms": { "type": "integer", "minimum": 0 },
+        "max_players": { "type": "integer", "minimum": 2, "maximum": 4 },
+        "min_players_shortlist": { "type": "integer", "minimum": 2 },
+        "min_players_1v1": { "type": "integer", "minimum": 2 },
+        "min_players_bo4": { "type": "integer", "minimum": 2 },
+        "max_players_bo4": { "type": "integer", "minimum": 2, "maximum": 4 },
+        "heads_up": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["time_limit_sec", "win_condition"],
+          "properties": {
+            "time_limit_sec": { "type": "integer", "minimum": 0 },
+            "win_condition": { "type": "string", "enum": ["survival_or_points", "last_man_standing"] }
+          }
+        },
+        "shortlist": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["time_limit_sec", "win_condition"],
+          "properties": {
+            "time_limit_sec": { "type": "integer", "minimum": 0 },
+            "win_condition": { "type": "string", "enum": ["survival_or_points", "last_man_standing"] }
+          }
+        },
+        "bo4": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["wins_needed", "round_duration_sec", "break_duration_sec", "new_seed_per_round", "max_rounds"],
+          "properties": {
+            "wins_needed": { "type": "integer", "minimum": 1, "maximum": 5 },
+            "round_duration_sec": { "type": "integer", "minimum": 0 },
+            "break_duration_sec": { "type": "integer", "minimum": 0 },
+            "new_seed_per_round": { "type": "boolean" },
+            "max_rounds": { "type": "integer", "minimum": 1, "maximum": 10 }
+          }
+        }
+      }
+    },
+
+    "randomizer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "shuffle_algorithm", "seed_bit_size", "seed_format", "pieces", "bag_size"],
+      "properties": {
+        "algorithm": { "type": "string", "enum": ["7-bag"] },
+        "shuffle_algorithm": { "type": "string", "enum": ["fisher_yates"] },
+        "seed_bit_size": { "type": "integer", "minimum": 8, "maximum": 64 },
+        "seed_format": { "type": "string", "enum": ["uint32"] },
+        "pieces": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["I", "O", "T", "S", "Z", "J", "L"] },
+          "uniqueItems": true,
+          "minItems": 7,
+          "maxItems": 7
+        },
+        "bag_size": { "type": "integer", "minimum": 1 }
+      }
+    },
+
+    "chat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["global", "room"],
+      "properties": {
+        "global": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_length", "rate_limit_ms", "buffer_size", "spam_repeat_threshold", "profanity_filter"],
+          "properties": {
+            "max_length": { "type": "integer", "minimum": 1, "maximum": 1000 },
+            "rate_limit_ms": { "type": "integer", "minimum": 0 },
+            "buffer_size": { "type": "integer", "minimum": 1 },
+            "spam_repeat_threshold": { "type": "integer", "minimum": 1 },
+            "profanity_filter": { "type": "boolean" }
+          }
+        },
+        "room": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fast_phrase_max_length", "spectators_readonly"],
+          "properties": {
+            "fast_phrase_max_length": { "type": "integer", "minimum": 1, "maximum": 200 },
+            "spectators_readonly": { "type": "boolean" }
+          }
+        }
+      }
+    },
+
+    "anticheat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["piece_lock_verification", "disconnect_on_mismatch", "max_ping_jitter_ms"],
+      "properties": {
+        "piece_lock_verification": { "type": "boolean" },
+        "disconnect_on_mismatch": { "type": "boolean" },
+        "max_ping_jitter_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+
+    "garbage_visual": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pieces_per_line", "color_pool"],
+      "properties": {
+        "pieces_per_line": { "type": "integer", "minimum": 1 },
+        "color_pool": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["I_cyan", "O_yellow", "T_purple", "S_green", "Z_red", "J_blue", "L_orange"] },
+          "uniqueItems": true,
+          "minItems": 7,
+          "maxItems": 7
+        }
+      }
+    }
+  }
+}
