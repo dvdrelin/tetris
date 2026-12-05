@@ -95,6 +95,12 @@ function saveProfiles(dbPath: string, profiles: Record<string, PlayerProfileReco
   renameSync(tmpPath, dbPath)
 }
 
+/** Hygiene (PLAN_BLOCK_H H3 note): floor a possibly-garbage stat to a safe non-negative integer —
+ *  NaN/Infinity/negative/undefined all become 0 instead of poisoning the lifetime counters. */
+function safeNonNegativeInt(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0
+}
+
 /** One seat in a finished match, as the room server sees it at the final whistle. */
 export interface MatchParticipantInput {
   playerId: string
@@ -236,7 +242,7 @@ export class ProfileService {
       const newRd = evolveRd(prof.rd, prof.sigma, daysSince)
 
       // Block G: the PC bonus rides on top of placement + duration EXP (doc §2.1).
-      const perfectClears = Math.max(0, Math.floor(p.perfectClears ?? 0))
+      const perfectClears = safeNonNegativeInt(p.perfectClears)
       const expGained =
         expForPlacement(p.placement) + durationBonus(durationMs) + EXP_PER_PERFECT_CLEAR * perfectClears
       const newExp = prof.exp + expGained
@@ -253,15 +259,15 @@ export class ProfileService {
       prof.tier = tier.id
       prof.gamesPlayed += 1
       if (p.placement === 1) prof.wins += 1
-      prof.totalLinesCleared += Math.max(0, p.lines)
+      prof.totalLinesCleared += safeNonNegativeInt(p.lines)
       // Block G: lifetime counters (server-side stats; exposed via GET /api/mp/profile).
       prof.perfectClears += perfectClears
-      prof.totalAttacksSent += Math.max(0, Math.floor(p.attacksSent ?? 0))
-      prof.totalAttacksNullified += Math.max(0, Math.floor(p.attacksNullified ?? 0))
+      prof.totalAttacksSent += safeNonNegativeInt(p.attacksSent)
+      prof.totalAttacksNullified += safeNonNegativeInt(p.attacksNullified)
       // Block H (§1/§6): best_score keeps the highest certified score ever posted (garbage-safe:
       // negative/NaN/missing floor to zero and never lower the stored best).
       const rawScore = p.score ?? 0
-      prof.bestScore = Math.max(prof.bestScore, Number.isFinite(rawScore) ? Math.max(0, Math.floor(rawScore)) : 0)
+      prof.bestScore = Math.max(prof.bestScore, safeNonNegativeInt(rawScore))
       prof.lastMatchAt = new Date(now).toISOString()
 
       updates.push({
