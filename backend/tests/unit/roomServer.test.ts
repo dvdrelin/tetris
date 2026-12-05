@@ -64,7 +64,8 @@ const now = () => clock
 
 function newServer(): RoomServer {
   clock = 1_000_000
-  return new RoomServer({ now, graceMs: 5_000 })
+  // Block AFK: legacy tests run without idle detection (the AFK describe injects a real timeout).
+  return new RoomServer({ now, graceMs: 5_000, afkTimeoutMs: 10_000_000 })
 }
 
 function connect(server: RoomServer): FakeSocket {
@@ -363,7 +364,7 @@ describe('block E2: shortlist elimination and force start', () => {
   })
 
   test('a full room that will not ready up unlocks the host\'s force start', async () => {
-    const server = new RoomServer({ now, graceMs: 5_000, readyCheckTimeoutMs: 30 })
+    const server = new RoomServer({ now, graceMs: 5_000, readyCheckTimeoutMs: 30, afkTimeoutMs: 10_000_000 })
     const host = connect(server)
     host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host' } })
     const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
@@ -385,7 +386,7 @@ describe('block E2: shortlist elimination and force start', () => {
   })
 
   test('only the host may force start', async () => {
-    const server = new RoomServer({ now, graceMs: 5_000, readyCheckTimeoutMs: 30 })
+    const server = new RoomServer({ now, graceMs: 5_000, readyCheckTimeoutMs: 30, afkTimeoutMs: 10_000_000 })
     const host = connect(server)
     host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host' } })
     const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
@@ -982,7 +983,7 @@ describe('block G: disconnect penalty in the rating', () => {
   function ratingServer(): { server: RoomServer; profiles: ProfileService; cleanup: () => void } {
     const dir = mkdtempSync(join(tmpdir(), 'neon-room-disconnect-'))
     const profiles = new ProfileService({ dbPath: join(dir, 'players.json') })
-    const server = new RoomServer({ now, graceMs: 5_000, profileService: profiles })
+    const server = new RoomServer({ now, graceMs: 5_000, profileService: profiles, afkTimeoutMs: 10_000_000 })
     return { server, profiles, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
   }
 
@@ -1226,7 +1227,7 @@ describe('block H: match score on the verdict', () => {
   function ratingServer(): { server: RoomServer; profiles: ProfileService; cleanup: () => void } {
     const dir = mkdtempSync(join(tmpdir(), 'neon-room-score-'))
     const profiles = new ProfileService({ dbPath: join(dir, 'players.json') })
-    const server = new RoomServer({ now, graceMs: 5_000, profileService: profiles })
+    const server = new RoomServer({ now, graceMs: 5_000, profileService: profiles, afkTimeoutMs: 10_000_000 })
     return { server, profiles, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
   }
 
@@ -1399,7 +1400,7 @@ describe('block E5: rating rides on match_over', () => {
   function ratingServer(): { server: RoomServer; profiles: ProfileService; cleanup: () => void } {
     const dir = mkdtempSync(join(tmpdir(), 'neon-room-rating-'))
     const profiles = new ProfileService({ dbPath: join(dir, 'players.json') })
-    const server = new RoomServer({ now, graceMs: 5_000, profileService: profiles })
+    const server = new RoomServer({ now, graceMs: 5_000, profileService: profiles, afkTimeoutMs: 10_000_000 })
     return { server, profiles, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
   }
 
@@ -1505,6 +1506,160 @@ describe('block E5: rating rides on match_over', () => {
       expect(profiles.getProfile('pid-guest')?.gamesPlayed).toBe(1)
       // bo4 K=24, 2-player field at equal MMR: S=1/0, Expected 0.5 → ±12.
       expect(winner.rating.mmrDelta).toBeCloseTo(12, 5)
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
+  })
+})
+
+describe('block AFK: idle detection (07_AFK_DETECTION)', () => {
+  // The production tolerance is 60 s (MP_AFK_TIMEOUT_MS); the tests inject the same value, so the
+  // fake clock advances in real seconds. Legacy describes run with afkTimeoutMs: 10_000_000 —
+  // their idle seats predate the feature and must not be disturbed.
+  function afkServer(): { server: RoomServer; profiles: ProfileService; cleanup: () => void } {
+    const dir = mkdtempSync(join(tmpdir(), 'neon-room-afk-'))
+    const profiles = new ProfileService({ dbPath: join(dir, 'players.json') })
+    const server = new RoomServer({ now, graceMs: 5_000, afkTimeoutMs: 60_000, profileService: profiles })
+    return { server, profiles, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+  }
+
+  /** A room of `n` seats (profile ids pid-0000..), all ready, the match running. */
+  function field(server: RoomServer, league: 'heads_up' | 'shortlist' | 'bo4', n: number) {
+    const seats: { ws: FakeSocket; playerId: string; token: string }[] = []
+    const host = connect(server)
+    host.emitMessage({ type: ClientMsgType.CreateRoom, payload: { name: 'Host', profileId: 'pid-0000', league } })
+    const code = host.lastOf(ServerMsgType.RoomCreated).payload.room.code
+    const hostCreated = host.lastOf(ServerMsgType.RoomCreated).payload
+    seats.push({ ws: host, playerId: hostCreated.playerId, token: hostCreated.token })
+    for (let i = 1; i < n; i++) {
+      const ws = connect(server)
+      ws.emitMessage({ type: ClientMsgType.JoinRoom, payload: { code, name: `Guest${i}`, profileId: `pid-000${i}` } })
+      const created = ws.lastOf(ServerMsgType.RoomCreated).payload
+      seats.push({ ws, playerId: created.playerId, token: created.token })
+    }
+    for (const s of seats) s.ws.emitMessage({ type: ClientMsgType.SetReady, payload: { ready: true } })
+    return { seats, code, ids: seats.map((s) => s.playerId), tokens: seats.map((s) => s.token) }
+  }
+
+  const warnings = (ws: FakeSocket): any[] => ws.sent.filter((m) => m.type === ServerMsgType.AfkWarning)
+  const eliminations = (ws: FakeSocket): any[] => ws.sent.filter((m) => m.type === ServerMsgType.PlayerEliminated)
+
+  test('an idle seat is warned after the timeout, with secondsLeft', () => {
+    jest.useFakeTimers()
+    const { server, cleanup } = afkServer()
+    try {
+      const { seats, ids } = field(server, 'shortlist', 2)
+      jest.advanceTimersByTime(59_999)
+      expect(warnings(seats[1].ws)).toHaveLength(0) // one millisecond early: nobody is warned yet
+      jest.advanceTimersByTime(1)
+      const w = warnings(seats[1].ws)
+      expect(w).toHaveLength(1)
+      expect(w[0].payload).toEqual({ playerId: ids[1], secondsLeft: 60 })
+      expect(warnings(seats[0].ws)).toHaveLength(1) // the host idles too — both seats are warned
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
+  })
+
+  test('the second timeout eliminates; one warning per seat, never two', () => {
+    jest.useFakeTimers()
+    const { server, cleanup } = afkServer()
+    try {
+      const { seats, ids } = field(server, 'shortlist', 2)
+      jest.advanceTimersByTime(60_000) // round one: both warned
+      jest.advanceTimersByTime(60_000) // round two: both idle again — the host is armed first and goes out
+      expect(warnings(seats[0].ws)).toHaveLength(1) // sticky: no second warning for anybody
+      expect(warnings(seats[1].ws)).toHaveLength(1)
+      const elim = eliminations(seats[0].ws)
+      expect(elim).toHaveLength(1) // the match ends the moment one seat is left — the guest stays in
+      expect(elim[0].payload).toMatchObject({ playerId: ids[0], reason: 'afk' })
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.reason).toBe('last_standing')
+      expect(over.payload.winnerId).toBe(ids[1])
+      expect(over.payload.results.find((r: any) => r.playerId === ids[1]).rating).toBeTruthy()
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
+  })
+
+  test('a piece_lock resets the tolerance window', () => {
+    jest.useFakeTimers()
+    const { server, cleanup } = afkServer()
+    try {
+      const { seats } = field(server, 'shortlist', 2)
+      const seed = seedOf(seats[0].ws)
+      jest.advanceTimersByTime(59_000)
+      seats[1].ws.emitMessage({ type: ClientMsgType.PieceLock, payload: honestFirstLock(seed) }) // B is alive
+      jest.advanceTimersByTime(59_000)
+      expect(warnings(seats[1].ws)).toHaveLength(0) // B's window restarted at 59 s — the warning is due at 119 s
+      jest.advanceTimersByTime(1_000)
+      expect(warnings(seats[1].ws)).toHaveLength(1) // 119 s: B's window expired — warned
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
+  })
+
+  test('bo4: the warning survives across rounds — the next round eliminates without a new one', () => {
+    jest.useFakeTimers()
+    const { server, profiles, cleanup } = afkServer()
+    try {
+      const { seats, ids } = field(server, 'bo4', 2) // round 1 running
+      jest.advanceTimersByTime(59_000)
+      seats[0].ws.emitMessage({ type: ClientMsgType.PieceLock, payload: honestFirstLock(seedOf(seats[0].ws)) }) // A stays un-warned in R1
+      jest.advanceTimersByTime(1_000) // t=60 s: B warned (A locked a second ago)
+      expect(warnings(seats[1].ws)).toHaveLength(1)
+      seats[0].ws.emitMessage({ type: ClientMsgType.Surrender }) // A concedes round 1 → B takes the round
+      expect(seats[1].ws.lastOf(ServerMsgType.RoundOver).payload).toMatchObject({ round: 1, winnerId: ids[1] })
+      jest.advanceTimersByTime(MP_CONFIG.bo4BreakMs + 50) // round 2
+      expect(seats[0].ws.lastOf(ServerMsgType.GameStart).payload.round).toBe(2)
+      // A locks a half-second before its own timeout every round: the warning mark is sticky, so a
+      // warned seat goes out on the next timeout no matter what — A must never collect one after R1.
+      jest.advanceTimersByTime(59_500)
+      seats[0].ws.emitMessage({ type: ClientMsgType.PieceLock, payload: honestFirstLock(seedOf(seats[0].ws)) })
+      jest.advanceTimersByTime(500) // t=60 s: B is already warned → eliminated at once, no new warning
+      expect(warnings(seats[1].ws)).toHaveLength(1) // sticky across the whole series
+      expect(eliminations(seats[0].ws).some((e) => e.payload.playerId === ids[1] && e.payload.reason === 'afk')).toBe(true)
+      expect(seats[0].ws.lastOf(ServerMsgType.RoundOver).payload).toMatchObject({ round: 2, winnerId: ids[0] })
+      // Rounds 3 and 4: B keeps going out on the spot, A takes the series 3-1.
+      for (let round = 3; round <= 4; round++) {
+        jest.advanceTimersByTime(MP_CONFIG.bo4BreakMs + 50)
+        expect(seats[0].ws.lastOf(ServerMsgType.GameStart).payload.round).toBe(round)
+        jest.advanceTimersByTime(59_500)
+        seats[0].ws.emitMessage({ type: ClientMsgType.PieceLock, payload: honestFirstLock(seedOf(seats[0].ws)) })
+        jest.advanceTimersByTime(500)
+        expect(seats[0].ws.lastOf(ServerMsgType.RoundOver).payload).toMatchObject({ round, winnerId: ids[0] })
+      }
+      const over = seats[0].ws.lastOf(ServerMsgType.MatchOver)
+      expect(over.payload.reason).toBe('points')
+      expect(over.payload.winnerId).toBe(ids[0]) // A: rounds 2-4; B: round 1
+      expect(warnings(seats[1].ws)).toHaveLength(1) // B was warned exactly once in the whole series
+      // The AFK mark rides disconnectedSeats → the series verdict rates B with the P5 penalty.
+      const b = over.payload.results.find((r: any) => r.playerId === ids[1])
+      expect(b.rating.mmrDelta).toBeLessThan(0)
+    } finally {
+      jest.useRealTimers()
+      cleanup()
+    }
+  })
+
+  test('a dropping seat is on the grace path, not the idle one', () => {
+    jest.useFakeTimers()
+    const { server, cleanup } = afkServer()
+    try {
+      const { seats } = field(server, 'shortlist', 2)
+      jest.advanceTimersByTime(30_000)
+      seats[1].ws.emit('close') // B loses the socket — its idle timer is cleared on close
+      jest.advanceTimersByTime(5_000 + 1) // grace expires → 'disconnect', not 'afk'
+      const elim = eliminations(seats[0].ws)
+      expect(elim).toHaveLength(1)
+      expect(elim[0].payload.reason).toBe('disconnect')
+      expect(warnings(seats[1].ws)).toHaveLength(0) // B was never idle-warned
+      jest.advanceTimersByTime(60_000) // and no AFK clock runs behind the grace path either
+      expect(warnings(seats[1].ws)).toHaveLength(0)
     } finally {
       jest.useRealTimers()
       cleanup()
