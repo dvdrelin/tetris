@@ -12,7 +12,7 @@
 > - **P1/P2/P4/P6/P7 (баланс)** — **не применялись**: `backend/src/config/mpBalance.ts` честно
 >   зеркалит `02_GAME_CONFIG.json` v1.0.0 (ceil-округление, Single=1, delay 400 мс и т.д.);
 > - **P5/P8 (рейтинг)** — блок E, вне v1;
-> - **P9a (JSON Schema), P9b (colorblind-палитра)** — не сделаны.
+> - **P9a (JSON Schema)** — реализован (блок P9a, 2026-12-05); **P9b (colorblind-палитра)** — снят владельцем 2026-12-05.
 > Сводная таблица по всем дизайн-докам — в `design.game/README.md`.
 
 ---
@@ -559,6 +559,12 @@ Neon:       3200+
 ## P9. Качество жизни (JSON Schema / Colorblind / Fast phrase spam)
 
 ### P9a. JSON Schema для game-config.json
+
+> **Реализовано (блок P9a, 2026-12-05; план — `docs/PLAN_BLOCK_P9A.md`):** схема —
+> `design.game/game-config.schema.json` (draft-07; в промпте ниже путь «game-design/» —
+> устаревший), `$schema` в конфиге — ссылка на неё; валидация — jest + ajv
+> (`backend/tests/unit/gameConfigSchema.test.ts`) + тест-зеркало `mpBalance.ts` ↔ JSON.
+> P9b (colorblind) снят с объёма решением владельца 2026-12-05.
 
 **Сейчас:** `"$schema": "Neon Tetris Server Configuration v1.0"` — это просто строка, не ссылка на реальную схему.
 
