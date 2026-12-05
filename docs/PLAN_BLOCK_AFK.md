@@ -34,7 +34,7 @@
 
 1. **Порог 60 с** (Q1): `MP_CONFIG.afkTimeoutMs = num('MP_AFK_TIMEOUT_MS', 60_000)`.
 2. **Реакция (Q2):** первый таймаут = предупреждение, второй = выбытие. Предупреждение — новый
-   протокольный message `ServerMsgType.AfkWarning` payload `{ seatId: string; secondsLeft: number }`,
+   протокольный message `ServerMsgType.AfkWarning` payload `{ playerId: string; secondsLeft: number }`,
    таргетированное idle-месту (остльным не видно до самого выбытия). Frontend — баннер по паттерну
    `mp-banner-warn` (`data-testid="mp-afk-warning"`).
 3. **Штраф (Q3):** выбытие с reason `afk` идёт через существующий `eliminateSeat`; `:1656`
@@ -61,11 +61,13 @@
 
 ## Этапы
 
-### A1 — shared + конфиг — ~10 строк
+### A1 — shared + конфиг — ~10 строк ✅ (2026-12-05)
 - `shared/src/net/protocol.ts`: `EliminationReason += 'afk'`; `ServerMsgType.AfkWarning` +
-  payload-интерфейс `{ seatId, secondsLeft }` (аддитивно — форму существующих сообщений не трогаем).
+  payload-интерфейс `{ playerId, secondsLeft }` (аддитивно — форму существующих сообщений не трогаем).
 - `backend/src/config/mpConfig.ts`: `afkTimeoutMs: num('MP_AFK_TIMEOUT_MS', 60_000)`.
-- `npm.cmd run build:shared` (после shared-правок) + tsc.
+- `npm.cmd run build:shared` (после shared-правок) + tsc. ✅ (shared 0, tsc-be 0, vue-tsc 0,
+  backend jest 268 — union-расширение фронт не ломает; поле payload — `playerId` по конвенции
+  протокола вместо `seatId` из решения 2).
 
 ### A2 — roomServer: таймер, предупреждение, выбытие — ~120 строк + ~8 тестов
 - `Room`: `afkWarnedSeats: Set<string>`, `afkTimers: Map<string, NodeJS.Timeout>` (+ init/чистка:

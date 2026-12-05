@@ -295,6 +295,8 @@ export enum ServerMsgType {
   QueueStatus = 'queue_status',
   /** Block F (05_RATING §4.2): the match formed — pre-match popup with a confirm countdown. */
   MatchFound = 'match_found',
+  /** Block AFK (07_AFK_DETECTION): a targeted warning to an idle seat — one more timeout and it is out. */
+  AfkWarning = 'afk_warning',
   Pong = 'pong',
   ConnTestAck = 'conn_test_ack', // one ack per probe frame, with the server's counters for this socket
   Error = 'error',
@@ -503,8 +505,10 @@ export interface GameStartPayload {
 
 export type MatchOverReason = 'surrender' | 'forfeit' | 'survival' | 'points' | 'topout' | 'last_standing';
 
-/** Why a seat left a multi-player (shortlist/bo4) match while the rest kept playing. */
-export type EliminationReason = 'topout' | 'surrender' | 'reload' | 'left' | 'disconnect' | 'invalid_move';
+/** Why a seat left a multi-player (shortlist/bo4) match while the rest kept playing.
+ *  Block AFK (design.game/07_AFK_DETECTION.md): 'afk' — the seat stayed connected but went idle
+ *  past the AFK timeout (warned first, eliminated on the second timeout). */
+export type EliminationReason = 'topout' | 'surrender' | 'reload' | 'left' | 'disconnect' | 'invalid_move' | 'afk';
 
 export interface PlayerEliminatedPayload {
   playerId: string;
@@ -512,6 +516,13 @@ export interface PlayerEliminatedPayload {
   reason: EliminationReason;
   /** Survivors still in the match (shortlist/bo4); empty once the match is decided. */
   survivors: string[];
+}
+
+/** Block AFK (07_AFK_DETECTION): targeted warning to an idle seat — the elimination timeout is
+ *  `secondsLeft` away; another timeout without a piece_lock eliminates the seat (reason 'afk'). */
+export interface AfkWarningPayload {
+  playerId: string;
+  secondsLeft: number;
 }
 
 /** How a bo4 round ended: the last seat standing, or the clock ran out (top scorer won). */
@@ -695,6 +706,7 @@ export type ServerMessage =
   | { type: ServerMsgType.GarbageApplied; payload: GarbageAppliedPayload }
   | { type: ServerMsgType.OpponentDropped; payload: OpponentDroppedPayload }
   | { type: ServerMsgType.PlayerEliminated; payload: PlayerEliminatedPayload }
+  | { type: ServerMsgType.AfkWarning; payload: AfkWarningPayload }
   | { type: ServerMsgType.RoundOver; payload: RoundOverPayload }
   | { type: ServerMsgType.BreakStart; payload: BreakStartPayload }
   | { type: ServerMsgType.ResyncRequest; payload: ResyncRequestPayload }

@@ -17,6 +17,9 @@ export const MP_CONFIG = Object.freeze({
   maxPlayersCap: 4,
   /** Delay between `game_start` broadcast and the aligned round start (client countdown). */
   startDelayMs: num('MP_START_DELAY_MS', 2000),
+  /** Block AFK (07_AFK_DETECTION): idle seat tolerance in an active match — a warning fires at
+   *  this timeout, the second one eliminates the seat (reason 'afk', P5 like a disconnect). */
+  afkTimeoutMs: num('MP_AFK_TIMEOUT_MS', 60_000),
   /** How long a dropped socket keeps its seat before being replaced/forfeited (block C reconnect). */
   rejoinGraceMs: num('MP_REJOIN_GRACE_MS', 120_000),
   chatCooldownMs: num('MP_CHAT_COOLDOWN_MS', 500),
