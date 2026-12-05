@@ -97,14 +97,17 @@
 
 ## Reference: Rotation System Fix
 
-**См. также:** `docs/PHASE1_FIXES.md` — раздел 1.5
+**См. также:** `docs/PHASE1_FIXES.md` — раздел 1.5. Актуальный справочник —
+`docs/ROTATION_SYSTEM_REFERENCE.md`.
 
-Вращение фигур (актуальный боевой код — `frontend/src/shared/**`):
-- `PIECE_SHAPES` (`shared/domain/pieces.ts`) — матрицы 3×3 (T,S,Z,J,L), 4×4 (I), 2×2 (O), по 4 клетки в каждой ориентации
-- `GameEngine.rotatePiece(rotationIndex, direction)` (`shared/engine/game-engine.ts:219-246`) — канонические SRS wall kicks
-- `isValidPosition(piece, pos)` (`game-engine.ts:362+`) — проверка только заполненных клеток и границ поля
-- ghost-фигура считается в Pinia-сторе (`stores/gameStore.ts:152` `getGhostY`), **не** в движке и **не** в `board.ts`
-- kick-таблицы: 8 направленных пар поворотов (`0>1`, `1>0`, `1>2`, `2>1`, `2>3`, `3>2`, `3>0`, `0>3`),
+Вращение фигур (боевой код — с MP блока A живёт в пакете `shared/`, корень репозитория):
+- `PIECE_SHAPES` (`shared/src/domain/pieces.ts`) — матрицы 3×3 (T,S,Z,J,L), 4×4 (I), 2×2 (O), по 4 клетки в каждой ориентации
+- `GameEngine.rotatePiece` (`shared/src/engine/game-engine.ts`) — канонические SRS wall kicks
+- `isValidPosition(piece, pos)` — проверка только заполненных клеток и границ поля
+- ghost-фигура считается **в движке** (`GameEngine.getGhostY()`/`landingRow()` — единственный
+  источник; с блока 5 сингла A7; сторе остаётся только прочитать значение)
+- kick-таблицы: 12 направленных пар поворотов — 8 пар 90° (`0>1`, `1>0`, `1>2`, `2>1`, `2>3`,
+  `3>2`, `3>0`, `0>3`) + 4 пары 180° (`0>2`, `2>0`, `1>3`, `3>1`, блок 3 сингла A5),
   отдельные для I и JLSTZ, по 5 смещений; ось Y движка направлена вниз → знаки `y` инвертированы.
   Формулировка «11 позиций (включая диагональные)» относилась к legacy `app.js` и боевому коду не соответствует.
 - Проверка: `frontend/tests/unit/rotation-geometry.test.ts`, `frontend/tests/unit/rotation-kicks.test.ts`

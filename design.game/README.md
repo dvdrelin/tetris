@@ -9,17 +9,39 @@
 | № | Файл | Содержание | Кому читать |
 |---|------|-----------|-------------|
 | 01 | [01_NEON_TETRIS_GDD.md](./01_NEON_TETRIS_GDD.md) | Основной GDD: PvP-атака, баланс, Seed-синхронизация, лобби, Ready Check, чаты. | Разработчики, UI-дизайнер, геймдизайнер |
-| 02 | [02_GAME_CONFIG.json](./02_GAME_CONFIG.json) | Все балансные числа в JSON: атака, комбо, задержки, лиги, randomizer. | Бэкенд-разработчик (грузится как конфиг) |
+| 02 | [02_GAME_CONFIG.json](./02_GAME_CONFIG.json) | Все балансные числа в JSON: атака, комбо, задержки, лиги, randomizer. | Бэкенд-разработчик (дизайн-источник; в рантайме — зеркало `backend/src/config/mpBalance.ts`) |
 | 03 | [03_SEQUENCE_DIAGRAMS.md](./03_SEQUENCE_DIAGRAMS.md) | Mermaid-диаграммы: полный цикл матча, раздача фигур, Queue Delay + Counteract, Perfect Clear, Ready Check Timeout. | Разработчики (фронтенд + бэкенд) |
 | 04 | [04_SPECTATOR_MODE.md](./04_SPECTATOR_MODE.md) | Режим зрителя: роли, UI (сетка стаканов 2×2, карусель на мобильных), WebSocket-поток, ограничения. | Фронтенд-разработчик, UI-дизайнер |
 | 05 | [05_RATING_ELO_SYSTEM.md](./05_RATING_ELO_SYSTEM.md) | Система рейтинга: MMR/Glicko-2, EXP и уровни, подбор игроков (matchmaking), таблица рангов, хранение. | Бэкенд-разработчик, аналитик |
+| 06 | [06_DEEP_DIVE_AND_FIX_PROMPTS.md](./06_DEEP_DIVE_AND_FIX_PROMPTS.md) | Deep-dive ревью дизайна (P1–P9): корневые причины балансных/архитектурных проблем и промпты для их исправления. | Геймдизайнер, разработчики (предложения, не спецификация) |
+
+---
+
+## Статус реализации (2026-12-05)
+
+Мультиплеерный MVP выпущен 2026-11-02 (`2.26.11`). Что из дизайн-база реализовано, а что нет —
+решения зафиксированы в `docs/MP_RECON.md` §6 (скоуп v1 принял пользователь):
+
+| Дизайн-документ | Статус |
+|---|---|
+| 01 GDD: seed-система, `global_step`, верификация `piece_lock`, garbage-атаки с Queue Delay + Counteract, Perfect Clear + иммунитет, чат комнаты, fast phrase, Ready Check | ✅ реализовано в MVP (комнаты — по коду; список комнат/лобби-лист и глобальный чат — вне v1) |
+| 01 GDD: лиги, лобби-список, 4 игрока/BO4/Shortlist | ⏳ блок E, вне v1 |
+| 02_GAME_CONFIG.json | ✅ зеркало в `backend/src/config/mpBalance.ts` (числа совпадают, v1.0.0); предложения 06-дока по балансировке **не** применялись |
+| 03 Sequence diagrams | ✅ соответствующие потоки реализованы (цикл матча, раздача, Queue Delay + Counteract, Perfect Clear); Ready Check Timeout — упрощён до ready-статусов без таймаута |
+| 04 Spectator mode | ⏳ не реализован (блок E) |
+| 05 Rating/Glicko-2 | ⏳ не реализован (блок E) |
+| 06 Deep-dive промпты | частично superseded: P3 (реконнект) реализован иначе — rejoin по токену + grace + мягкий ресинхрон шагов (`docs/MP_NETWORK.md`); P9c (anti-spam fast phrase) реализован; P1/P2/P4/P6/P7 (баланс) не применялись; P5/P8 (рейтинг) — блок E; P9a (JSON Schema) и P9b (colorblind) не сделаны |
 
 ---
 
 ## Как использовать
 
-1. **Начинать с [01_NEON_TETRIS_GDD.md](./01_NEON_TETRIS_GDD.md)** — общая картина.
-2. **[02_GAME_CONFIG.json](./02_GAME_CONFIG.json)** — скопировать на сервер как `game-config.json` (подгружается при старте без пересборки).
+1. **Начинать с [01_NEON_TETRIS_GDD.md](./01_NEON_TETRIS_GDD.md)** — общая картина; статус
+   реализации по каждому документу — в таблице выше.
+2. **[02_GAME_CONFIG.json](./02_GAME_CONFIG.json)** — дизайн-источник балансных чисел. **В рантайме
+   не загружается:** бэкенд использует скомпилированное зеркало `backend/src/config/mpBalance.ts`
+   («keep the two files in sync» — комментарий в файле). При ребалансировке править оба файла
+   и гонять тесты `matchState`.
 3. **[03_SEQUENCE_DIAGRAMS.md](./03_SEQUENCE_DIAGRAMS.md)** — открыть в VS Code (расширение Mermaid) или на [mermaid.live](https://mermaid.live) для визуализации потоков.
 4. **[04_SPECTATOR_MODE.md](./04_SPECTATOR_MODE.md)** и **[05_RATING_ELO_SYSTEM.md](./05_RATING_ELO_SYSTEM.md)** — читать параллельно с основным GDD при реализации соответствующих модулей.
 

@@ -5,35 +5,45 @@
 ## ✨ Особенности
 
 - **Неоновая графика** — светящиеся блоки, частицы, анимированный фон
-- **2 режима** — Аркадный (авто-дроп, комбо) и Хардкор
-- **7-Bag randomizer** — честное распределение фигур
-- **Ghost piece** — предсказание места падения
+- **2 режима** — Аркадный (авто-дроп, комбо) и Хардкор (мгновенная смерть при блокировке)
+- **7-Bag randomizer** — честное распределение фигур; seed-PRNG — общий мешок на MP-матч
+- **Ghost piece** — предсказание места падения (единственный расчёт — в движке, `GameEngine.getGhostY()`)
 - **Комбо-система** — множитель за последовательные очистки
 - **Таблица рекордов** — сохранение лучших результатов на сервере
-- **Канонические SRS wall kicks** — 8 направленных пар поворотов, отдельные таблицы для I и JLSTZ
+- **Канонические SRS wall kicks** — 8 направленных пар 90°-поворотов + 180°, отдельные таблицы для I и JLSTZ
+- **Мультиплеер (MVP, выпущен)** — комнаты по коду, 1v1 heads-up с garbage-атаками,
+  серверный реплей проверяет каждый лок, логи матчей и офлайн-реплей
+- **Мобильное управление** — тач-панель кнопок, тот же путь ввода, что у клавиатуры
 
-> **Управление только клавиатурное.** Touch-/swipe-обработчиков в `frontend/src` нет
-> (поиск по `touch|swipe|pointerdown|pointerup` → 0 совпадений); ввод читается одним
-> `keydown`-слушателем в `frontend/src/components/GameView.vue` → `gameStore.handleKey`.
+> **Ввод:** клавиатура (слушатели `keydown`/`keyup` в `GameView.vue` → `InputController`
+> (`shared/src/input/`) → `gameStore.handleCommand`) и, на сенсорных устройствах
+> (`matchMedia('(pointer: coarse)')`), панель `TouchControls.vue`. Оба пути порождают одни и
+> те же `InputAction` — тайминг (DAS/ARR) и механика не дублируются.
 
 ## 🎮 Управление
 
 | Клавиша | Действие |
 |---------|----------|
-| ← → / A D | Движение |
-| ↑ / W / X / Z / C | Вращение CW |
-| Q | Вращение CCW |
+| ← → / A D | Движение (DAS 167 мс / ARR 33 мс) |
+| ↑ / W / X | Вращение CW |
+| Z / Q | Вращение CCW |
+| R | Вращение 180° |
 | ↓ / S | Soft Drop |
 | Space | Hard Drop |
-| P / Esc | Пауза / Выход в меню |
+| C / Shift | Hold |
+| P | Пауза |
+| Esc | Снять паузу, иначе выход в меню |
 | Enter | Рестарт после Game Over |
+
+Карта клавиш — единый источник `KEY_MAP` в `shared/src/input/input-actions.ts`; подсказки меню и HUD
+рендерятся из того же `CONTROL_HINTS`.
 
 ## 🚀 Запуск локально
 
 ```bash
 npm install
-npm run dev          # Frontend (:3001) + Backend (:3000)
-npm run build        # vue-tsc (типы, включая .vue) + vite build → frontend/dist
+npm run dev          # shared (tsc -w) + frontend (:3001) + backend (:3000)
+npm run build        # shared (tsc) + backend (tsc) + frontend (vue-tsc + vite build → frontend/dist)
 ```
 
 ## 🐳 Деплой с Docker
@@ -84,53 +94,69 @@ PM2 в скрипте больше нет — этого контура на с�
 
 ```
 tetris/
-├── frontend/src/          # Vue 3 + Pinia + TypeScript
-│   ├── components/        # GameBoard, MenuView, GameView, LeaderboardView
-│   ├── engine/            # renderer.ts (canvas-рендер по DTO из стора)
-│   ├── stores/            # gameStore, leaderboardStore
-│   └── shared/            # GameEngine, BoardManager, PieceFactory, types
-├── backend/src/           # Express + WebSocket
-│   ├── servers/           # GameServer, WebSocket handling
-│   ├── routes/            # API endpoints (score, leaderboard, health)
-│   └── services/          # ScoreService
-├── nginx-proxy/           # Nginx proxy + Let's Encrypt
-│   ├── docker-compose.yml
-│   └── README.md
-├── tests/                 # E2E тесты (Playwright)
-├── frontend/tests/        # Unit тесты (Jest)
-├── backend/tests/         # Unit тесты (Jest)
-├── docs/                  # Документация
-└── app.js                 # legacy-версия игры: НЕ подключается к frontend/index.html и не участвует в сборке
+├── shared/src/               # @neon-tetris/shared — общая доменная логика (workspace-пакет)
+│   ├── domain/               #   types, board, pieces (SRS-матрицы), player-name
+│   ├── engine/               #   game-engine.ts (GameEngine, SRS-кики), seed-PRNG
+│   ├── cqrs/                 #   commands, queries
+│   ├── input/                #   input-actions (KEY_MAP), repeat-controller (DAS/ARR), touch
+│   ├── net/                  #   protocol.ts — типизированный WS-протокол MP
+│   └── config/               #   game-config, control-hints
+├── frontend/src/             # Vue 3 + Pinia + TypeScript
+│   ├── components/           # MenuView, GameView, GameBoard, HudView, LeaderboardView,
+│   │                         # RoomView, MultiplayerGameView, TouchControls
+│   ├── engine/               # renderer.ts (canvas-рендер по DTO из стора)
+│   └── stores/               # gameStore, leaderboardStore, multiplayerStore
+├── backend/src/              # Express + ws
+│   ├── servers/              # roomServer.ts — MP-комнаты (пришёл на смену удалённого GameServer)
+│   ├── routes/               # gameRouter, healthRouter, mpLogRouter (GET /api/mp/matches)
+│   ├── services/             # scoreService, matchState (серверный реплей), matchLog (JSONL)
+│   ├── tools/                # mpReplay.ts — офлайн-реплей логов матчей
+│   └── config/               # mpConfig (лимиты/тайминги), mpBalance (зеркало 02_GAME_CONFIG.json)
+├── scripts/                  # app-version.cjs (формат версии), mp-logs.mjs (чтение логов MP)
+├── tests/                    # E2E тесты (Playwright)
+├── frontend/tests/, backend/tests/   # Unit тесты (Jest)
+├── design.game/              # дизайн-доки: GDD, конфиг, диаграммы, зрители, рейтинг, deep-dive
+├── nginx-proxy/              # Nginx proxy + Let's Encrypt
+├── docs/                     # Документация
+└── app.js                    # legacy-версия игры: НЕ подключается к frontend/index.html и не участвует в сборке
 ```
 
 ## 📚 Документация
 
 | Документ | Описание | Статус |
 |----------|----------|--------|
-| [PLAN.md](docs/PLAN.md) | **Главный план** — 4 фазы: баг-фиксы, архитектура, мультиплеер, Docker+HTTPS | v1.5 |
-| [PHASE1_FIXES.md](docs/PHASE1_FIXES.md) | **Фаза 1: Исправление багов** — Game Over, score, menu, leaderboard | ✅ Завершено |
-| [PHASE2_ARCHITECTURE.md](docs/PHASE2_ARCHITECTURE.md) | **Фаза 2: Архитектура + Тесты** — SRP, 74 теста, render loop fix | ✅ Завершено |
-| [PHASE3_MULTIPLAYER.md](docs/PHASE3_MULTIPLAYER.md) | **Фаза 3: Мультиплеер** — Lobby, Chat, PvP через WebSocket | ⬜ Не начато |
-| [architecture.md](docs/architecture.md) | **Архитектура** — детальное описание слоёв, потоков данных, решений | актуально |
+| [PLAN.md](docs/PLAN.md) | **Главный план** — фазы 1–5 + деплой-контур | v1.6 |
+| [PHASE1_FIXES.md](docs/PHASE1_FIXES.md) | **Фаза 1: Исправление багов** — Game Over, score, menu, leaderboard | ✅ Завершено (история) |
+| [PHASE2_ARCHITECTURE.md](docs/PHASE2_ARCHITECTURE.md) | **Фаза 2: Архитектура + Тесты** — SRP, render loop fix | ✅ Завершено (история) |
+| [PHASE3_MULTIPLAYER.md](docs/PHASE3_MULTIPLAYER.md) | **Фаза 3: Мультиплеер** — MVP-скоуп, протокол, flow | ✅ Завершено (MVP) |
+| [MP_RECON.md](docs/MP_RECON.md) | Разведка MP: решения (§6) и журнал реализации блоков A–D + раунды | актуально |
+| [MP_NETWORK.md](docs/MP_NETWORK.md) | Сетевая механика MP: транспорт, потери, ресинхрон, диагностика, логи | актуально |
+| [SINGLE_PLAYER_DECISIONS.md](docs/SINGLE_PLAYER_DECISIONS.md) | Решения по синглу (блоки 1–7): механика, управление, UI, бэкенд | ✅ Завершено |
+| [architecture.md](docs/architecture.md) | **Архитектура** — слои, потоки данных, решения, trade-offs | актуально |
 | [ROTATION_SYSTEM_REFERENCE.md](docs/ROTATION_SYSTEM_REFERENCE.md) | **Вращение фигур** — матрицы и SRS kick-таблицы боевого движка | актуально |
-| [errors.md](docs/errors.md) | **Реестр ошибок** A–H со статусами «исправлено» | перепроверен аудитом |
-| [AUDIT_REPORT.md](docs/AUDIT_REPORT.md) | **Аудит**: противоречия доков ↔ кода, регрессия вращения, P0/P1/P3 и замеры после починки | актуально |
-| [SESSION_CONTEXT.md](docs/SESSION_CONTEXT.md) | **Контекст сессии** — полное состояние проекта | актуально |
+| [errors.md](docs/errors.md) | **Реестр ошибок** A–I со статусами «исправлено» | перепроверен аудитом |
+| [AUDIT_REPORT.md](docs/AUDIT_REPORT.md) | **Аудит**: противоречия доков ↔ кода, регрессия вращения, P0–P3 и замеры | история (§1–§10 — до починки; §12.4 обновлён) |
+| [SESSION_CONTEXT.md](docs/SESSION_CONTEXT.md) | **Контекст сессии** — полное состояние проекта и журнал раундов | актуально |
+| [design.game/README.md](design.game/README.md) | Дизайн-доки: GDD, балансный конфиг, диаграммы, зрители (04), рейтинг (05), deep-dive (06) | дизайн-база + статус реализации |
 
 ## 🧪 Тестирование
 
 ```bash
-npm run test            # Jest (frontend + backend)
+npm run test            # Jest (frontend + backend workspaces)
 npm run test:e2e        # Playwright E2E
+npm run mp:logs         # чтение логов MP-матчей с сервера (нужен MP_ADMIN_TOKEN)
+npm run mp:replay -- <файл> [--diagnose]   # офлайн-реплей лога матча
 ```
 
-**Результаты (перепроверено после обновления зависимостей — jest 30 / vite 8 / tsx):**
-- Frontend unit: **109 тестов** в 6 сюитах (engine, board, pieces, renderer, `rotation-geometry`, `rotation-kicks`)
-- Backend unit: **36 тестов** в 3 сюитах (scoreService, `gameRouter` — границы HTTP-API,
-  `health` — `GET /api/health` (15 тестов): ok/degraded, отсутствие HTML, неизменяемость `scores.json`,
-  резолв `version` из `APP_VERSION` и фолбэк на `backend/package.json`)
-- E2E (Playwright): **19 тестов** в 3 файлах (game flow, keyboard controls, пауза/рестарт, leaderboard,
-  реальный поворот и hard drop на канвасе, smoke-проверка `GET /api/health`) — webServer поднимает backend через `tsx watch`, frontend через `vite 8`
+**Результаты (финальный раунд «лог v3 ч.2», коммит `c9eea9f`, 2026-11-02 — журнал в
+`docs/SESSION_CONTEXT.md`):**
+- Frontend unit: **276 тестов** (движок, board, pieces, renderer, rotation-geometry/-kicks, seeded bag,
+  garbage, mechanics, input, multiplayerStore, protocol, UI)
+- Backend unit: **126 тестов** (scoreService, gameRouter, health, rateLimit, roomServer, matchState,
+  matchLog, mpResync, mpConnTest, mpLockShape, sharedEngine, mpMatchIntegration)
+- E2E (Playwright): **59 тестов** в 13 файлах (game flow, keyboard, пауза/рестарт, leaderboard +
+  деградация, health, меню-раскладка на 6 разрешениях, touch, имя игрока, rate-limit,
+  MP-комната на двух браузерных контекстах, причина смерти в хардкоре, UI-обратная связь)
 
 ## 🔒 Зависимости
 
@@ -150,13 +176,20 @@ npm run test:e2e        # Playwright E2E
 
 ## 🏗 Архитектура
 
-- **CQRS** — Commands (Start, Move, Rotate, Drop) / Queries (GetState, GetNextPiece, GetBoardState);
-  query-путь реализован в движке, но UI им не пользуется (см. `docs/errors.md` C2)
+- **Monorepo, 3 workspace-пакета**: `shared` (`@neon-tetris/shared` — домен, движок, ввод, CQRS,
+  WS-протокол), `frontend` (Vue 3 + Pinia), `backend` (Express + ws). Фронт и бэк импортируют
+  общий код по подпутям `@neon-tetris/shared/...`
+- **CQRS** — Commands (Start, Move, Rotate, Drop, Hold, Tick) / Queries (GetState, GetNextPiece, GetBoardState);
+  query-путь реализован в движке, но UI им не пользуется (см. `docs/errors.md` C2 — открыто намеренно)
 - **OOP** — GameEngine, BoardManager, PieceFactory
 - **SOLID** — каждая ответственность в отдельном классе
-- **Pinia** — state management (gameStore, leaderboardStore)
-- **Express + WebSocket** — REST API (`/api/score`, `/api/scores`, `/api/leaderboard`, `/api/player/:name`,
-  `/api/health`) работает; WebSocket-сервер (`backend/src/servers/gameServer.ts`) поднят и проксируется (`/ws`), но
-  **real-time синхронизации игры нет**: фронтенд не открывает ни одного сокета (0 упоминаний
-  `WebSocket|ws://|wss://` в `frontend/src`), а `GameServer.handleAction` — заглушка. Мультиплеер —
-  не начатая Фаза 3 (`docs/PHASE3_MULTIPLAYER.md`)
+- **Pinia** — state management (gameStore, leaderboardStore, multiplayerStore)
+- **REST API**: `/api/score`, `/api/scores`, `/api/leaderboard`, `/api/player/:name`,
+  `/api/health`, `/api/mp/matches` (под `MP_ADMIN_TOKEN`)
+- **Мультиплеер (MVP, выпущен 2026-11-02)**: комнаты по коду через один WS-эндпоинт `/ws`
+  (`backend/src/servers/roomServer.ts`, lifecycle `lobby→playing→over`, grace/rejoin-токены),
+  типизированный протокол в `shared/src/net/protocol.ts`, клиент — `frontend/src/stores/multiplayerStore.ts`.
+  Сервер ведёт реплей каждого матча (`services/matchState.ts`): каждый `piece_lock` проверяется
+  полностью, нарушение → `invalid_move` + forfeit; мягкий ресинхрон пропущенных шагов; логи матчей
+  — JSONL (`services/matchLog.ts`) с диагностикой и приватностью живого матча.
+  Механика сети: `docs/MP_NETWORK.md`; решения и журнал реализации: `docs/MP_RECON.md`

@@ -15,7 +15,7 @@
 
 ---
 
-## Легенда严重ности
+## Легенда серьёзности
 
 | Уровень | Значение |
 |---------|----------|
@@ -307,7 +307,7 @@ direction !== 'ccw'` → команда игнорируется, а не пре
 `gameRouter.ts` использовал `(req: any, res: any)` (`gameRouter.ts:8-42`). Нет auth; параметры
 запросов конвертировались через `parseInt` без проверки на `NaN`, что передавало `NaN` в сервис.
 
-**Рекомендация.** Типизировать handlers, добавлять валидацию (typeschema/коercion) и защиту от `NaN`.
+**Рекомендация.** Типизировать handlers, добавлять валидацию (typeschema/coercion) и защиту от `NaN`.
 
 **Исправление.** Handlers типизированы (`Request`/`Response`). Введена помощь `toInt()` с проверкой
 `Number.isFinite`; `POST /score` требует строковый `playerName` и конечное числовое `score`, иначе
@@ -351,7 +351,7 @@ private handleAction(ws, msg): void {
 после создания `playerId`. `handleAction` берёт `playerId = this.wsToPlayer.get(ws)` (иначе отвечает
 ошибкой «Not connected to a game»), а `handleLeave` удаляет игрока по его id из всех трёх maps.
 
-### D2. REST без валидации и аутентификации 🔵 [✅ исправлено] — типизированный роутер с коercion
+### D2. REST без валидации и аутентификации 🔵 [✅ исправлено] — типизированный роутер с coercion
 
 `gameRouter.ts`: `POST /score` требовал `playerName`+`score`, но не проверял типы; `GET /scores,
 /leaderboard,/player/:name` передавали `NaN` при некорректных query-параметрах.
@@ -463,7 +463,7 @@ esbuild — тот же движок, что использует Vite для б
 | P2 🟠✅ | B5 (Hardcore не enforced) | Мгновенная смерть при касании стен/потолка в Hardcore (`hardcoreDeath()`) | game-engine.ts |
 | 🔵✅ | B6 (две системы частиц) | Движковая система частиц удалена; UI-система сохранена | game-engine.ts |
 | P1 🟠✅ | D1 (ws→player маппинг) | `Map<WebSocket, playerId>` в handleJoin/handleAction/handleLeave | gameServer.ts |
-| 🔵✅ | D2 (REST без валидации) | Типизированный роутер, `toInt()`-коercion, 400 на некорректный ввод | gameRouter.ts |
+| 🔵✅ | D2 (REST без валидации) | Типизированный роутер, `toInt()`-coercion, 400 на некорректный ввод | gameRouter.ts |
 | 🔵🔴✅ | D3 (persistence) | Атомарная запись (temp+rename), лог ошибки загрузки вместо молчаливого `[]` | scoreService.ts |
 | 🔵✅ | C3 (мёртвые deps) | Удалены `better-sqlite3`, `uuid` из backend/package.json; позже — `@types/uuid` и `@types/better-sqlite3` из devDependencies | package.json |
 | 🔵✅ | C4 (`req/res: any`) | Типизированные handlers, валидация + защита от NaN | gameRouter.ts |

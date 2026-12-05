@@ -1,16 +1,19 @@
 # Архитектура проекта Neon Tetris
 
 Подробная документация архитектуры веб-игры «Тетрис» (неоновый стиль). Проект — это
-monorepo на npm workspaces, состоящий из двух независимых, но связанных проектов:
-**frontend** (SPA на Vue 3) и **backend** (Node.js + Express + WebSocket).
+monorepo на npm workspaces из **трёх** пакетов: **`shared`** (`@neon-tetris/shared` — доменная
+логика, общая обоим слоям: домен, движок, ввод, CQRS, WS-протокол), **frontend** (SPA на Vue 3)
+и **backend** (Node.js + Express + ws).
 
 ---
 
 ## 1. Обзор проекта
 
-- **Название пакета:** `neon-tetris` (версия 1.0.0), приватный моно-репозиторий.
-- **Цель:** браузерная игра Тетрис с неоновой графикой, двумя режимами сложности и
-  REST/WS API для сохранения очков и лидербордов (задел под мультиплеер).
+- **Название пакета:** `neon-tetris` (версия 2.26.11 — мультиплеерный MVP; формат полноценной
+  сборки — `2.<YY>.<MM>.<git short hash>`, источник `scripts/app-version.cjs`), приватный моно-репозиторий.
+- **Цель:** браузерная игра Тетрис с неоновой графикой, двумя режимами сложности,
+  REST/WS API для сохранения очков и лидербордов, и мультиплеерный MVP: комнаты по коду,
+  1v1 heads-up с garbage-атаками и серверной реплей-верификацией каждого хода.
 - **Архитектурные идеи:**
   - Разделение на **доменную логику** (чистые классы) и **представление** (UI).
   - Применение паттерна **CQRS** к игровому движку: команды изменяют состояние,
@@ -25,59 +28,83 @@ monorepo на npm workspaces, состоящий из двух независи�
 |-------------|--------------------------------|-------------------------------------|
 | Frontend    | Vue 3 `^3.4`                   | UI-фреймворк (смешанный API)        |
 | State       | Pinia `^2.1.7`                 | Управление состоянием                |
-| Build       | Vite `^5.0`, @vitejs/plugin-vue `^4.4` | сборка, dev-сервер (порт 3001) |
-| TS          | TypeScript `^5.3`              | типизация                           |
+| Build       | Vite `^8.3`, @vitejs/plugin-vue `^6.0` | сборка, dev-сервер (порт 3001) |
+| TS          | TypeScript `^5.9`              | типизация                           |
 | Backend     | Node.js, Express `^4.22.3`     | HTTP/REST API                       |
 | Backend     | ws `^8.16.0`                   | WebSocket-сервер (мультиплеер)      |
 | Backend     | (были `better-sqlite3`, `uuid`) | зависимости **удалены** из package.json после фикса C3; id → crypto.randomUUID, persistence — через fs |
-| Shared      | —                              | доменная логика, общая для обоих слоёв |
+| Shared      | workspace-пакет `@neon-tetris/shared` (`shared/src`) | доменная логика, движок, ввод, CQRS и WS-протокол — общие для обоих слоёв; импорт по подпутям `@neon-tetris/shared/...` |
 
 ---
 
 ## 3. Структура репозитория
 
 ```
-tetris/                          (корень monorepo, npm workspaces: frontend, backend)
-├── package.json                 # root scripts (dev/build/start), npm-run-all
-├── tsconfig.base.json           # общие компиляторные опции (alias @shared/* удалён, C5)
+tetris/                          (корень monorepo, npm workspaces: shared, frontend, backend)
+├── package.json                 # root scripts (dev/build/test/mp:logs/mp:replay), npm-run-all
+├── tsconfig.base.json           # общие компиляторные опции
+│
+├── shared/                      # @neon-tetris/shared — общая доменная логика (workspace-пакет)
+│   ├── src/
+│   │   ├── domain/              # types.ts, board.ts, pieces.ts (SRS-матрицы, buildPiece), player-name.ts
+│   │   ├── engine/              # game-engine.ts (GameEngine, SRS kick-таблицы), seed-PRNG
+│   │   ├── cqrs/                # commands.ts, queries.ts
+│   │   ├── input/               # input-actions.ts (KEY_MAP), repeat-controller.ts (DAS/ARR),
+│   │   │                        # input-controller.ts, touch.ts
+│   │   ├── net/                 # protocol.ts — типизированный WS-протокол MP (Client/ServerMsgType)
+│   │   └── config/              # game-config.ts, control-hints.ts
+│   └── package.json
 │
 ├── frontend/                    # Vue 3 SPA
-│   ├── package.json             # vue, pinia (+ dev: vite, vue-tsc)
+│   ├── package.json             # vue, pinia, @neon-tetris/shared (+ dev: vite, vue-tsc, jest)
 │   ├── index.html               # точка монтирования #app
 │   ├── env.d.ts                 # типы для *.vue и vite/client
-│   ├── vite.config.mts          # alias @ -> src; прокси /api и /ws на :3000
+│   ├── vite.config.mts          # прокси /api и /ws на :3000; define.__APP_VERSION__
 │   └── src/
 │       ├── main.ts              # createApp + createPinia, mount('#app')
-│       ├── App.vue              # корень: переключатель MenuView / GameView
-│       ├── shared/              # ← доменная логика (общая)
-│       │   ├── domain/          #   types.ts, board.ts, pieces.ts
-│       │   ├── cqrs/            #   commands.ts, queries.ts
-│       │   └── config/          #   game-config.ts
-│       ├── stores/              # pinia-хранилище
-│       │   └── gameStore.ts     # мост UI <-> engine, ввод с клавиатуры, частицы
-│       └── components/          # представления
-│           ├── App-level:        MenuView.vue (меню, выбор режима, поле имени)
-│           │                     GameView.vue (контейнер + обработка нажатий)
-│           │                     GameBoard.vue (canvas-рендер + игровой цикл)
-│           └── HudView.vue      # HUD: счёт/уровень/линии/комбо/следующая фигура
+│       ├── App.vue              # корень: переключатель MenuView / GameView / комнаты / матча
+│       ├── engine/              # renderer.ts (canvas-рендер по DTO из стора)
+│       ├── stores/              # pinia-хранилища
+│       │   ├── gameStore.ts     # мост UI <-> движок (сингл)
+│       │   ├── leaderboardStore.ts
+│       │   └── multiplayerStore.ts  # WS-клиент MP: комната, матч, чат, garbage, реконнект
+│       └── components/          # MenuView, GameView, GameBoard, HudView, LeaderboardView,
+│                                # RoomView, MultiplayerGameView, TouchControls
 │
-└── backend/                     # Node.js сервер
-    ├── package.json             # express, ws
-    ├── tsconfig.json            # target ES2020, module commonjs, rootDir src
-    └── src/
-        ├── index.ts             # создание app/httpServer/ws + upgrade-роутинг /ws
-        ├── servers/
-        │   └── roomServer.ts    # WebSocket: комнаты, lifecycle, chat, relay+verify piece_lock
-        ├── config/
-        │   ├── mpConfig.ts      # транспортные лимиты/тайминги MP (env-перекрытия)
-        │   └── mpBalance.ts     # боевая таблица MP (зеркало design.game/02_GAME_CONFIG.json)
-        ├── routes/
-        │   └── gameRouter.ts    # REST: POST /score, GET /scores,/leaderboard,/player/:name
-        ├── middleware/
-        │   └── rate-limit.ts    # RateLimiter: скользящее окно на IP (без зависимостей)
-        └── services/
-            ├── matchState.ts    # серверный реплей партии: верификация локов, garbage-очередь
-            └── scoreService.ts  # persistence в data/scores.json + лидерборды
+├── backend/                     # Node.js сервер
+│   ├── package.json             # express, ws, @neon-tetris/shared
+│   └── src/
+│       ├── index.ts             # app/httpServer/ws + upgrade-роутинг /ws + heartbeat + transportStats
+│       ├── servers/
+│       │   └── roomServer.ts    # WS: комнаты, lifecycle, chat, fast_phrase, relay+verify piece_lock
+│       ├── config/
+│       │   ├── mpConfig.ts      # транспортные лимиты/тайминги MP (env-перекрытия)
+│       │   ├── mpBalance.ts     # боевая таблица MP (зеркало design.game/02_GAME_CONFIG.json)
+│       │   └── runtime.ts       # BOOT_ID + RUNTIME_VERSION — идентичность процесса для логов матчей
+│       ├── routes/
+│       │   ├── gameRouter.ts    # REST: POST /score, GET /scores,/leaderboard,/player/:name
+│       │   ├── healthRouter.ts  # GET /api/health (db/static/websocket/runtime/api)
+│       │   └── mpLogRouter.ts   # GET /api/mp/matches[/:file][/replay] под MP_ADMIN_TOKEN
+│       ├── middleware/
+│       │   └── rate-limit.ts    # RateLimiter: скользящее окно (IP для score; кадры для WS)
+│       ├── services/
+│       │   ├── matchState.ts    # серверный реплей партии: верификация локов, garbage-очередь
+│       │   ├── matchLog.ts      # JSONL-лог на матч (backend/data/mp-matches), приватность live
+│       │   └── scoreService.ts  # persistence в data/scores.json + лидерборды
+│       └── tools/
+│           └── mpReplay.ts      # офлайн-реплей лога матча (npm run mp:replay [--diagnose])
+│
+├── scripts/                     # app-version.cjs (единый источник формата версии),
+│                                # mp-logs.mjs (чтение логов MP с сервера)
+├── tests/                       # E2E тесты (Playwright)
+├── frontend/tests/, backend/tests/  # unit-тесты (Jest)
+├── design.game/                 # дизайн-доки (GDD, 02_GAME_CONFIG.json, диаграммы, зрители, рейтинг)
+├── nginx-proxy/                 # Nginx proxy + Let's Encrypt
+├── docs/                        # документация
+├── Dockerfile                   # multi-stage сборка (builder: shared/frontend/backend → production)
+├── docker-compose.yml           # сервис с VIRTUAL_HOST; build.args.APP_VERSION
+├── deploy.sh                    # SSH-деплой: clone → rsync → docker compose build/up + проверки
+└── app.js                       # legacy-версия игры: НЕ подключается к frontend/index.html и не участвует в сборке
 ```
 
 ---
@@ -116,8 +143,8 @@ tetris/                          (корень monorepo, npm workspaces: fronten
 │  │   └─ GAME_CONFIG / SCORING_CONFIG (frozen)                │ │
 │  └───────────────────────────────────────────────────────────┘ │
 └───────────────────────────────┬───────────────────────────────┘
-                                │ (чистая логика, импортируется и из frontend через relative,
-                                │  и задумана для reuse в backend через alias @shared/*)
+                                │ (чистая логика — workspace-пакет `shared` (`shared/src`);
+                                │  frontend и backend импортируют её по `@neon-tetris/shared/...`)
 ┌───────────────────────────────▼───────────────────────────────┐
 │                        BACKEND (Node/Express)                  │
 │  ┌─────────────┐   HTTP    ┌──────────────┐                    │
@@ -130,7 +157,12 @@ tetris/                          (корень monorepo, npm workspaces: fronten
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-### 4.1 Доменный слой (`frontend/src/shared`)
+*Примечание: на диаграмме показан логический поток. Домен и движок физически живут в пакете
+`shared` (корень репозитория, workspace `@neon-tetris/shared`) — общий и для frontend, и для
+backend; на бэкенде к нему добавляются `roomServer`, `matchState` (реплей), `matchLog` и
+`mpLogRouter` (детали — §4.5).*
+
+### 4.1 Доменный слой (`shared/src/domain`)
 Чистая, без-UI логика игры:
 - **`types.ts`** — все типы и enum'ы проекта: `Cell`, `Position`, `Piece`, `GameState`,
   `Particle`, конфиги (`GameConfig`, `ScoringConfig`, `SpeedConfig`, `LockConfig`) и enum'ы `PieceType`, `GameMode`.
@@ -158,13 +190,13 @@ tetris/                          (корень monorepo, npm workspaces: fronten
   плюс `HARDCORE_SPEED_MULTIPLIER` и функция **`dropInterval(level, mode)`** —
   единственный источник интервала гравитации (блок 2 сингла, A1).
 
-### 4.2 CQRS (`frontend/src/shared/cqrs`)
+### 4.2 CQRS (`shared/src/cqrs`)
 - **`commands.ts`** — enum `CommandType` и набор интерфейсов команд с `payload`.
   `RotatePiece.payload.direction` принимает `'cw' | 'ccw' | '180'` (блок 3, A5); добавлена
   `HoldPiece` без payload (блок 3, A4).
 - **`queries.ts`** — enum `QueryType` и интерфейсы запросов.
 
-### 4.3 Игровой движок (`GameEngine`, `game-engine.ts`)
+### 4.3 Игровой движок (`GameEngine`, `shared/src/engine/game-engine.ts`)
 Сердце логики. Хранит приватное состояние (сетка, текущая фигура, позицию, вращение,
 счёт, уровень, линии, комбо, флаги) и exposes его через:
 - **Команды** — `handleCommand()` = `switch` с сужением типа (не `handlerMap`): StartGame, MovePiece
@@ -207,7 +239,7 @@ tetris/                          (корень monorepo, npm workspaces: fronten
   `handleCommand`, `togglePause` (пауза и возобновление одним переключателем, C2), `stopGame`
   (C5: выход в меню гасит движок без отправки счёта), `updateState`, `spawnParticles`,
   `updateParticles`; `playerName` — ref из `localStorage` с нормализацией под потолок бэкенда (C4).
-- **4.4.1 Слой ввода `frontend/src/shared/input/` (блок 4 сингла, B1/B2/B3):**
+- **4.4.1 Слой ввода `shared/src/input/` (блок 4 сингла, B1/B2/B3):**
   - `input-actions.ts` — словарь `InputAction` и `KEY_MAP` (клавиша → действие), `HELD_ACTIONS`
     (`left`, `right`, `softDrop` — только они автоповторяются), `isModifiedCombo()` (Ctrl/Alt/Cmd
     остаются браузеру), `actionToCommand()` — переход к командам CQRS.
@@ -245,9 +277,11 @@ tetris/                          (корень monorepo, npm workspaces: fronten
 ### 4.5 Backend
 - **`index.ts`** — Express + HTTP-сервер (порт `PORT || 3000`), роутинг `/api`,
   WebSocket-сервер (`ws`, режим `noServer`) и хендлер `upgrade` для подключения по `/ws`.
-  Один экземпляр `ScoreService` создаётся в `index.ts` и передаётся обоим роутерам
-  (`/api/health` и `/api`), чтобы health-проверка описывала ровно то хранилище, которым
-  пользуется игра. Порядок подключения критичен: `/api/health` → `createGameRouter` →
+  Один экземпляр `ScoreService` создаётся в `index.ts` и передаётся всем роутерам
+  (`/api/health`, `/api`, `/api/mp`), чтобы health-проверка описывала ровно то хранилище, которым
+  пользуется игра. Один `MatchLogStore` + `RoomServer` на процесс; `index.ts` же навешивает
+  heartbeat ws-ping и транспортные счётчики (`transportStats`) на каждый сокет.
+  Порядок подключения критичен: `/api/health` → `createGameRouter` → `createMpLogRouter` →
   `express.static(frontend/dist)` → SPA catch-all `app.get('*')`. Если поставить health
   после статики, `GET /api/health` вернёт HTML вместо JSON.
 - **`roomServer.ts`** — мультиплеерные комнаты (MP block B/C/D): коды комнат, lifecycle
@@ -288,6 +322,18 @@ tetris/                          (корень monorepo, npm workspaces: fronten
   считается незаданным — срабатывает фолбэк на `package.json`. Каждая проверка обёрнута в `try/catch`: упавшая проверка делает
   отчёт degraded, но никогда не роняет эндпоинт; в payload нет ни абсолютных путей,
   ни секретов.
+- **`mpLogRouter.ts`** — `GET /api/mp/matches[/:file][/replay]` под `MP_ADMIN_TOKEN`
+  (без токена — 503, логи остаются только по SSH). Для **идущего** матча API маскирует будущее:
+  `seed → null`, `nextType` вырезается, `rows` заменяются на `rowsCount`, ставится
+  `X-MP-Redacted: match_live`; после `match_over`/`match_closed` возвращается всё.
+- **`matchLog.ts`** (`MatchLogStore`) — на каждый матч один append-only JSONL в
+  `backend/data/mp-matches/` (`match_start` с составом/сидом/конфигом, каждый `piece_lock`
+  с вердиктом реплея, `garbage_scheduled`/`garbage_cancelled`, `resync_requested`,
+  `socket_closed`, `match_over` с `rngCalls`, `match_closed`); схема лога v3 описана в
+  `docs/MP_NETWORK.md` §8.
+- **`tools/mpReplay.ts`** — офлайн-реплей лога реальным `MatchState` (`npm run mp:replay`,
+  код возврата 1 при расхождении; `--diagnose` печатает diag-сводку на одном экране).
+  Чтение прод-логов с сервера — `scripts/mp-logs.mjs` (`npm run mp:logs`).
 
 ---
 
@@ -344,10 +390,18 @@ placePiece() → clearLines() > 0
 После партии (POST /api/score) → ScoreService.saveScore() → data/scores.json
 ```
 
-### 5.5 WebSocket (задел на мультиплеер)
-Клиент подключается по `/ws`, отправляет `{type:'join', payload:{name,mode}}`;
-сервер создаёт уникальный `playerId`, инициализирует пустое состояние и broadcast'ит
-`playerJoined`. Состояние игроков/сессий хранится в памяти (maps).
+### 5.5 WebSocket (мультиплеер, реализовано)
+Один эндпоинт `/ws` (`noServer` + ручной `upgrade` в `index.ts`, `maxPayload` 16 КиБ,
+heartbeat: серверный ws-ping 30 с + клиентский app-ping 25 с). Протокол типизирован и живёт в
+общем пакете: `shared/src/net/protocol.ts` (`ClientMsgType` / `ServerMsgType`, payload'ы).
+Группы сообщений — комнаты (`create_room`, `join_room`, `rejoin_room`, `set_ready`, `leave_room`,
+`chat`, `fast_phrase`, `room_created`/`room_snapshot`/`player_joined`/`player_left`) и матч
+(`game_start` с общим seed, `piece_lock` → релей `piece_locked`, `garbage_arrive`/`garbage_applied`,
+`resync_request`, `conn_test`/`conn_test_ack`, `surrender`, `match_over`, `pong`, `error`).
+Клиент — `frontend/src/stores/multiplayerStore.ts` (WS + реконнект + rejoin по токену); сервер —
+`RoomServer` (lifecycle, grace/rejoin, форфейты) + реплей каждого матча в `MatchState`.
+Состояние комнат — в памяти процесса (рестарт деплоя убивает матчи — принято для v1, MP_RECON §4).
+Полная механика сети (часы, потери, ресинхрон, диагностика, логи): `docs/MP_NETWORK.md`.
 
 ---
 
@@ -383,7 +437,7 @@ placePiece() → clearLines() > 0
 | Решение | Обоснование / компромисс |
 |---------|--------------------------|
 | CQRS в движке | Чёткое разделение мутаций/чтения; но добавляет обёртку `handlerMap`/switch и касты `any`. |
-| Домен «в frontend» | Логика живёт в UI-проекте, а не вынесена в отдельный пакет. Задуман alias `@shared/*`, но он **не используется** — импорт идёт по относительным путям. |
+| Домен — workspace-пакет `shared` | Логика вынесена из UI-проекта в корневой пакет `@neon-tetris/shared` (MP блок A): frontend и backend импортируют её по подпутям, общий код компилируется один раз. Прежнее состояние (домен внутри `frontend/src` + неиспользуемый alias `@shared/*`) удалено |
 | Ghost через вычисление в store | Позиция ghost считалась в Pinia (`getGhostY`) своей копией проверки коллизий; координаты были рассинхронизованы (B2). С блока 5 (A7) единственная реализация — `GameEngine.landingRow()`/`getGhostY()`, общий шаг с `hardDrop`; стор отдаёт рендереру только число `ghostY`. |
 | Один `togglePause` и одна кнопка (C2) | ⏸/▶ — один элемент под управлением `isPaused`; второй обработчик (`resumeGame`) удалён: два пути паузы неизбежно разъезжаются. |
 | Подсказки клавиш как данные (`CONTROL_HINTS`) | Меню и HUD рендерят один список; тест требует, чтобы каждый заявленный ключ был в `KEY_MAP` или в `VIEW_HINT_KEYS`. Минус: список надо руками синхронизировать с картой. |
@@ -393,15 +447,18 @@ placePiece() → clearLines() > 0
 | `engine.stop()` без `onGameOver` (C5) | Заброшенная партия не имеет права на `POST /api/score`. Компромисс: продолжить прерванную партию нельзя — только новая. |
 | 7-bag рандомизатор | Гарантирует равномерное распределение фигур; реализован вручную (Fisher–Yates). |
 | Файловая persistence вместо БД | Простота; запись теперь атомарная (temp+rename, D3). Зависимости `better-sqlite3`/`uuid` удалены из deps (C3). |
-| WebSocket без маппинга ws→player | Привязка действий/выхода к конкретному сокету была сломана (D1); теперь Map<WebSocket, playerId> — действия и leave корректны. Broadcast всем клиентам сохранён. |
+| Состояние MP — в памяти процесса | Комнаты/матчи живут в памяти бэкенда: рестарт деплоя убивает идущие матчи (место держится `MP_REJOIN_GRACE_MS`=120 с, дальше forfeit). Принято для v1: окно деплоя короткое, рейтинг не начисляется. Масштабирование (внешнее хранилище комнат) — не делалось |
 
 ---
 
 ## 9. Зависимости между модулями (сводка)
 
-- `App.vue` → `MenuView`, `GameView`; `main.ts` → `App`.
+- `App.vue` → `MenuView`, `GameView`, `RoomView`, `MultiplayerGameView`; `main.ts` → `App`.
 - `gameStore` → `GameEngine`, домен, CQRS, конфиг; управляет движком через callbacks.
 - `GameBoard`/`HudView` → `gameStore.gameState` (watch/ref); `GameBoard` рисует canvas + цикл tick.
-- `RoomView`/`MultiplayerGameView` → `multiplayerStore` (WS-клиент, MP-движок с seed, тени соперников).
+- `RoomView`/`MultiplayerGameView` → `multiplayerStore` (WS-клиент, матч с seed, тени соперников из релеев).
+- `multiplayerStore` → `shared/src/net/protocol.ts` (типы сообщений), `GameEngine` (локальный движок матча).
 - `GameEngine` → `BoardManager`, `PieceFactoryProvider`, `PIECE_SHAPES`, конфиги, CQRS.
-- Backend: `index.ts` → `RoomServer`, `ScoreService`(через router), роутер; `gameRouter` → `ScoreService`.
+- Backend: `index.ts` → `RoomServer`, `MatchLogStore`, `ScoreService`, роутеры (game/health/mpLog);
+  `RoomServer` → `MatchState` (реплей) + `MatchLogStore` (запись); `gameRouter` → `ScoreService`;
+  `mpLogRouter` → `MatchLogStore`; `mpReplay.ts` → `MatchState` + протокол (офлайн-разбор логов).

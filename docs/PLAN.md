@@ -1,7 +1,7 @@
 # Neon Tetris — Главный план обновлений
 
-**Версия:** v1.5
-**Дата:** 2025-09-13
+**Версия:** v1.6
+**Дата:** 2026-12-05 (выравнивание доков по факту; предыдущая редакция v1.5 от 2025-09-13)
 
 ## Статус
 
@@ -9,7 +9,7 @@
 |------|--------|
 | Фаза 1: Исправление багов | ✅ Завершено |
 | Фаза 2: Архитектурное ревью + Тесты | ✅ Завершено (74 теста, все прошли) |
-| Фаза 3: Мультиплеер | ⬜ Не начато (решается на старте MP) |
+| Фаза 3: Мультиплеер | ✅ Завершено (MVP): выпущен 2026-11-02, `2.26.11`; комнаты по коду, 1v1 heads-up с garbage-атаками, серверная реплей-верификация каждого лока. Скоуп и реализация — `MP_RECON.md` (§6–§7) и `SESSION_CONTEXT.md`. Блок E (список комнат/лиги, BO4/Shortlist, зрители, Glicko-2) — вне v1, не начат |
 | Фаза 4: Docker + HTTPS деплой | ✅ Завершено |
 | Фаза 5: Сингл — полностью (блоки 1–7) | ✅ Завершена (деплой `1.261101.b3659bc` на ntetris.ddns.net) |
 
@@ -45,13 +45,17 @@
 
 ---
 
-## Фаза 3: Мультиплеер — ⬜ Не начато
+## Фаза 3: Мультиплеер — ✅ Завершено (MVP)
 
-1. **Лобби** — список игроков, выбор, авто-подбор, ready
-2. **Чат** — до начала PvP, 10 сообщений
-3. **PvP** — два экрана, побеждает тот, чей противник закончил первым
+Реализовано и выпущено 2026-11-02 (блоки A–D + D6 и восемь отладочных раундов по живому проду —
+журнал в `SESSION_CONTEXT.md`, сводка блоков — Changes Log в `MP_RECON.md`). Скоуп (принял
+пользователь, `MP_RECON.md` §6): комната по коду (без списка комнат и лиг), 1v1 heads-up,
+garbage-атаки по `design.game/02_GAME_CONFIG.json`, чат комнаты + быстрые фразы в матче;
+клиентский движок даёт отклик, сервер ведёт реплей и полностью верифицирует каждый `piece_lock`.
+Не входит в v1 (блок E): список комнат/лобби/лиги, 4 игрока/BO4/Shortlist, зрители (design.game/04),
+Glicko-2/EXP (design.game/05).
 
-→ [Детали](PHASE3_MULTIPLAYER.md)
+→ [Разведка и решения](MP_RECON.md) · [Сетевая механика](MP_NETWORK.md) · [Статус задач](PHASE3_MULTIPLAYER.md)
 
 ---
 
@@ -133,12 +137,15 @@ MP (старый и новый дизайн) — отдельная тема, б
 - ✅ E2E тесты: 14 тестов проходят
 - ✅ Console error interception работает
 
-### Фаза 3
-- [ ] Лобби показывает онлайн
-- [ ] Выбор противника
-- [ ] Чат работает
-- [ ] PvP с двумя экранами
-- [ ] Победа: противник закончил первым
+### Фаза 3 — ✅ Выполнены (MVP; исходный черновик критериев — «выбор противника», «победа:
+### противник закончил первым» — заменён фактическим скоупом `MP_RECON.md` §6)
+- ✅ Комната по коду (вход по коду/ссылке; список комнат и лиги — блок E, вне v1)
+- ✅ Ready + старт матча с общим seed (один 7-bag мешок на комнату)
+- ✅ PvP: свой стакан (клиентский движок) + тень соперника из серверных релеев
+- ✅ Garbage-атаки по `02_GAME_CONFIG.json` (queue delay, counteract, иммунитет PC, кап 20)
+- ✅ Конец матча: topout / time-limit 180 с / forfeit (в т.ч. `invalid_move` после реплея);
+   результат сертифицирует сервер, причина уходит обеим сторонам
+- ✅ Чат (лобби) + быстрые фразы (в матче); реконнект/rejoin по токену; логи матчей и офлайн-реплей
 
 ### Фаза 5 — ✅ Выполнены
 - ✅ Одиночная партия доигрывается до конца на легальной скорости: автопадение в обоих режимах,
@@ -191,14 +198,15 @@ git clone --depth 1 https://github.com/dvdrelin/tetris.git /opt/neon-tetris-new
 rsync -a --delete --exclude=.git --exclude=node_modules --exclude=dist \
   --exclude=backend/data --exclude=nginx-proxy \
   /opt/neon-tetris-new/ /opt/neon-tetris/
-APP_VERSION="1.$(date -u +%y%m%d).$(git -C /opt/neon-tetris-new rev-parse --short HEAD)"
+APP_VERSION="2.$(date -u +%y).$(date -u +%m).$(git -C /opt/neon-tetris-new rev-parse --short HEAD)"
 rm -rf /opt/neon-tetris-new
 cd /opt/neon-tetris && APP_VERSION=$APP_VERSION docker compose build && docker compose up -d
 ```
 
 `deploy.sh` работает в тот же Docker-контур, который обслуживает домен: клонирует репозиторий на сервер,
 синхронизирует его `rsync`-ом с теми же исключениями, вычисляет `APP_VERSION` в формате
-`1.<YYMMDD>.<git short hash>` (например `1.261004.317de99`), передаёт её build-аргом в
+`2.<YY>.<MM>.<git short hash>` (например `2.26.11.317de99`; мажор 2 = мультиплеерный MVP,
+ставится вручную; единый источник формата — `scripts/app-version.cjs`), передаёт её build-аргом в
 `docker compose build && docker compose up -d` и проверяет ответ `https://<HOST>/`,
 `GET https://<HOST>/api/health` (снаружи и изнутри контейнера), совпадение `version` из health
 с вычисленной `APP_VERSION`, JSON-запрос к API и совпадение SHA-256 бандла «отдаётся через nginx»
@@ -212,7 +220,7 @@ PM2 в скрипте больше нет — PM2-контур удалён с �
 | `docker ps` | `neon-tetris`, `nginx-proxy`, `nginx-proxy-letsencrypt` — все `Up` |
 | `curl -s -o /dev/null -w '%{http_code}' https://ntetris.ddns.net/` | `200` |
 | `curl -s https://ntetris.ddns.net/api/health` | `200` + JSON `"status":"ok"` и `checks.db/static/websocket/runtime/api` со `"ok":true` (при проблеме — `503` + `"status":"degraded"`, тоже JSON) |
-| `"version"` в ответе `/api/health` | `1.<YYMMDD>.<git short hash>` деплояемого коммита (например `1.261004.317de99`); `1.0.0` означает, что образ собран без build-арга `APP_VERSION` |
+| `"version"` в ответе `/api/health` | `2.<YY>.<MM>.<git short hash>` деплояемого коммита (например `2.26.11.317de99`); `2.26.11` (фолбэк на `backend/package.json`) означает, что образ собран без build-арга `APP_VERSION` |
 | `curl -s https://ntetris.ddns.net \| grep -o 'assets/[^"]*'` | хэши бандла, собранные этим деплоем |
 | `curl -s https://ntetris.ddns.net/api/scores` | JSON сохранённых рекордов (`/opt/neon-tetris/backend/data/scores.json` деплоем не перезаписывается) |
 | `wss://ntetris.ddns.net/ws` | успешный WebSocket handshake |
