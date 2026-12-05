@@ -347,3 +347,11 @@ sequenceDiagram
   reason выбывания.
 - PC-бонус (+10) — `MatchState` не ведёт per-player счётчик Perfect Clear.
 - Поля `perfect_clears` / `total_attacks_*` / `best_score` из примера §6 — в профиле пока не копятся.
+
+**Решение владельца 2026-12-05 (блок G, в работе; план — `docs/PLAN_BLOCK_G.md`):** штраф
+дисконнект/AFK, PC-бонус EXP и поля профиля `perfect_clears`/`total_attacks_sent`/
+`total_attacks_nullified` взяты в работу блоком G. Зафиксировано: штрафуются только потери
+связи (`disconnect` с истёкшим grace и `reload`); добровольные уходы (`left`/`surrender`),
+`topout` и `invalid_move` — без штрафа; AFK-детект простоя вне объёма блока («дисконнект/AFK»
+трактуем как «потеря связи»); в bo4 дисконнект в любом раунде серии штрафует вердикт серии;
+`best_score` остаётся отложенным вместе с Match Score (§1).
