@@ -1,0 +1,112 @@
+{
+  "cellSizeGame": 24,
+  "tileSizeMaster": 96,
+  "glow": {
+    "frames": 12,
+    "durationMs": 80,
+    "loop": true
+  },
+  "colors": {
+    "blue": "#3B82F6",
+    "red": "#EF4444",
+    "green": "#22C55E",
+    "purple": "#A855F7"
+  },
+  "pieceGem": {
+    "I": "blue",
+    "J": "blue",
+    "O": "green",
+    "S": "green",
+    "Z": "red",
+    "L": "red",
+    "T": "purple"
+  },
+  "pieceMeta": {
+    "I": {
+      "gem": "blue",
+      "cells": 4,
+      "size": [
+        384,
+        96
+      ]
+    },
+    "O": {
+      "gem": "green",
+      "cells": 4,
+      "size": [
+        192,
+        192
+      ]
+    },
+    "T": {
+      "gem": "purple",
+      "cells": 6,
+      "size": [
+        288,
+        192
+      ]
+    },
+    "S": {
+      "gem": "green",
+      "cells": 6,
+      "size": [
+        288,
+        192
+      ]
+    },
+    "Z": {
+      "gem": "red",
+      "cells": 6,
+      "size": [
+        288,
+        192
+      ]
+    },
+    "J": {
+      "gem": "blue",
+      "cells": 6,
+      "size": [
+        288,
+        192
+      ]
+    },
+    "L": {
+      "gem": "red",
+      "cells": 6,
+      "size": [
+        288,
+        192
+      ]
+    }
+  },
+  "gemMatchRule": "Бонус-механика: 3+ одинаковых gem в одной линии (вертикаль / горизонталь / диагональ 'крест на крест') взрывают эту линию дополнительно к обычному сбросу tetris-линий. Реализация не входит в этот пак — только ассеты и маппинг.",
+  "integration": "Плитки tile_<color>.png кратно 24px (master 96, direct 24); в canvas рисовать drawImage(tile, x*24, y*24, 24, 24) вместо fillRect; piece_*.png — спрайты фигур rot-0 для превью/HUD; piece_*_glow.png — APNG-пульсация свечения.",
+  "files": [
+    "meta.json",
+    "models_preview.png",
+    "piece_I.png",
+    "piece_I_glow.png",
+    "piece_J.png",
+    "piece_J_glow.png",
+    "piece_L.png",
+    "piece_L_glow.png",
+    "piece_O.png",
+    "piece_O_glow.png",
+    "piece_S.png",
+    "piece_S_glow.png",
+    "piece_T.png",
+    "piece_T_glow.png",
+    "piece_Z.png",
+    "piece_Z_glow.png",
+    "pieces_sheet.png",
+    "tile_blue.png",
+    "tile_blue_24.png",
+    "tile_green.png",
+    "tile_green_24.png",
+    "tile_purple.png",
+    "tile_purple_24.png",
+    "tile_red.png",
+    "tile_red_24.png",
+    "tiles_sheet.png"
+  ]
+}
