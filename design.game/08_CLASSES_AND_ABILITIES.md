@@ -346,6 +346,15 @@ SFX — Stable Audio Open Small (Stability Community License, коммерч. < 
 | Умения warrior | `abilities/{breach,transfer_lines,earthquake}.png` | `20261208_105146_nt_ability_icons` |
 | Умения mage | `abilities/{purge_flame,garbage_surge,time_slow}.png` | `20261208_105146_nt_ability_icons` |
 
+Галерея оригиналов (256×256, прозрачный фон):
+
+| Класс / умение | Rogue | Warrior | Mage |
+|---|---|---|---|
+| **Класс** | <img src="../frontend/public/assets/classes/class_rogue.png" width="96" alt="rogue"> | <img src="../frontend/public/assets/classes/class_warrior.png" width="96" alt="warrior"> | <img src="../frontend/public/assets/classes/class_mage.png" width="96" alt="mage"> |
+| **Слот 1** | <img src="../frontend/public/assets/abilities/steal_from_queue.png" width="96" alt="steal-from-queue"> | <img src="../frontend/public/assets/abilities/breach.png" width="96" alt="breach"> | <img src="../frontend/public/assets/abilities/purge_flame.png" width="96" alt="purge-flame"> |
+| **Слот 2** | <img src="../frontend/public/assets/abilities/substitute_piece.png" width="96" alt="substitute-piece"> | <img src="../frontend/public/assets/abilities/transfer_lines.png" width="96" alt="transfer-lines"> | <img src="../frontend/public/assets/abilities/garbage_surge.png" width="96" alt="garbage-surge"> |
+| **Слот 3** | <img src="../frontend/public/assets/abilities/smoke_screen.png" width="96" alt="smoke-screen"> | <img src="../frontend/public/assets/abilities/earthquake.png" width="96" alt="earthquake"> | <img src="../frontend/public/assets/abilities/time_slow.png" width="96" alt="time-slow"> |
+
 QA-примечание: `class_mage` — флаг `interior_alpha_holes` (3 дырки / 26 px — негативное
 пространство вокруг парящей книги, приемлемо); у `time_slow`/`purge_flame` `stray_alpha_islands`
 — намеренные детальные фрагменты (осколки-тетромино / искры пламени). Регенерация не требуется.
