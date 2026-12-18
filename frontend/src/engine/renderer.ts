@@ -1,3 +1,4 @@
+import { ensureDndTilesLoaded, isDndTilesReady, drawDndTile } from './dnd-tiles'
 import { GameStateDTO, CELL_COLORS } from '../stores/gameStore'
 import { GameOverReason } from '@neon-tetris/shared/domain/types'
 
@@ -14,6 +15,9 @@ export interface RenderState {
   // Cause of the game over, transported from the engine. Without it a Hardcore death looks like an
   // Arcade one: the player sees "GAME OVER" on a nearly empty board and no way to learn why.
   overReason: GameOverReason | null
+  // DnD art POC (design.game/09 §1): draw cells from the tile pack (drawImage) instead of the
+  // classic neon fillRect. false = classic style; the toggle lives in the game store.
+  dndTiles: boolean
 }
 
 // Russian, two short lines each. HARD limit: the board canvas is boardWidth × 24 = 240 px, and
@@ -39,6 +43,8 @@ export function render(ctx: CanvasRenderingContext2D, state: RenderState, width:
   const currentPiece = state.currentPiece
   const currentPos = state.currentPos
   const ghostY = state.ghostY
+  const useDndTiles = state.dndTiles && isDndTilesReady()
+  if (state.dndTiles) ensureDndTilesLoaded()
 
   // Clear
   ctx.fillStyle = '#0a0a1a'
@@ -58,6 +64,9 @@ export function render(ctx: CanvasRenderingContext2D, state: RenderState, width:
     for (let x = 0; x < 10; x++) {
       const val = board[y]?.[x]
       if (val) {
+        if (useDndTiles && drawDndTile(ctx, val, x * CELL_SIZE, y * CELL_SIZE, CELL_SIZE)) {
+          continue
+        }
         const style = getCellStyle(val)
         ctx.fillStyle = style.backgroundColor
         ctx.shadowColor = style.boxShadow
@@ -97,6 +106,10 @@ export function render(ctx: CanvasRenderingContext2D, state: RenderState, width:
           const y = (currentPos!.y + r) * CELL_SIZE
           const cellColor = currentPiece.colors[r][c]
           const cellStyle = getCellStyle(cellColor)
+
+          if (useDndTiles && drawDndTile(ctx, cellColor, x, y, CELL_SIZE)) {
+            continue
+          }
 
           ctx.fillStyle = cellStyle.backgroundColor
           ctx.shadowColor = cellStyle.boxShadow

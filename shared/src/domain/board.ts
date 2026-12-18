@@ -98,6 +98,30 @@ export class BoardManager {
   }
 
   /**
+   * Gem Match POC (design.game/09 §4.3): взрыв заданных рядов ЦЕЛИКОМ (все клетки ряда,
+   * заполненный он или нет) со схлопыванием стека вниз. Отличается от clearLines, который
+   * снимает только ПОЛНЫЕ ряды: здесь ряд взрывается по правилу gem-скана, а не по заполненности.
+   * `rows` — индексы в текущих координатах поля (сверху вниз, как в cells); удалённые строки
+   * заменяются пустыми сверху. Возвращает число удалённых рядов.
+   */
+  clearRows(rows: number[]): number {
+    const doomed = new Set(rows.filter((y) => y >= 0 && y < this.height));
+    if (doomed.size === 0) return 0;
+    const kept: Cell[][] = [];
+    for (let y = 0; y < this.height; y++) {
+      if (!doomed.has(y)) kept.push([...this.cells[y]]);
+    }
+    const removed = this.height - kept.length;
+    for (let i = 0; i < removed; i++) {
+      kept.unshift(
+        Array.from({ length: this.width }, () => ({ value: 0, locked: false }))
+      );
+    }
+    this.cells = kept;
+    return removed;
+  }
+
+  /**
    * Multiplayer garbage rows (MP block A): `rows` are listed bottom-to-top — rows[0] lands as
    * the new bottom line. Cell value 0 is the hole (a never-locked empty cell), 1..7 are locked
    * colored blocks, so the row is exactly as the attack pipeline computed it (determinism: the

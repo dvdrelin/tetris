@@ -112,6 +112,13 @@ export default defineComponent({
 <template>
   <div class="game-container">
     <button class="menu-btn" @click="$emit('menu')" title="Выход в меню (Esc)">📋 Меню</button>
+    <button
+      class="dnd-btn"
+      @click="gameStore.toggleDndArt()"
+      title="Стиль поля: классический неон или DnD-плитки (POC, док 09)"
+    >
+      {{ gameStore.dndArt ? 'DnD-арт: вкл' : 'DnD-арт: выкл' }}
+    </button>
     <GameBoard />
     <HudView />
     <TouchControls :input="input" />
@@ -145,6 +152,28 @@ export default defineComponent({
 .menu-btn:hover {
   background: rgba(0, 245, 255, 0.2);
   box-shadow: 0 0 15px rgba(0, 245, 255, 0.3);
+}
+
+/* DnD art POC (design.game/09): the style toggle sits opposite the menu button. */
+.dnd-btn {
+  background: rgba(255, 215, 0, 0.1);
+  border: 2px solid #ffd700;
+  border-radius: 8px;
+  padding: 10px 16px;
+  font-size: 14px;
+  font-weight: 700;
+  color: #ffd700;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 100;
+}
+
+.dnd-btn:hover {
+  background: rgba(255, 215, 0, 0.2);
+  box-shadow: 0 0 15px rgba(255, 215, 0, 0.3);
 }
 
 /* Mobile (B3): the HUD drops under the board instead of squeezing it to the side. */

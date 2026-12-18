@@ -228,6 +228,18 @@ test.describe('Tetris Game E2E', () => {
   });
 
   test('Space (hard drop) locks the whole piece and scores', async ({ page }) => {
+    // POC gem-match (dev/dnd-poc): the rule scans the board after every piece_lock (doc 09 §4.2),
+    // so a locked piece can legitimately explode in the same frame (e.g. an I-piece lands as a
+    // run of 4) — the "lockedCells >= pieceCells" premise below assumes vanilla tetris. This
+    // spec's subject is the hard-drop input mechanic, so the rule is switched off through the
+    // same localStorage preference (frontend/src/stores/gameStore.ts GEM_MATCH_KEY).
+    await page.addInitScript(() => {
+      try {
+        localStorage.setItem('neon-tetris.gemMatch', '0');
+      } catch {
+        // Storage may be unavailable; the store falls back to the default (rule on).
+      }
+    });
     await page.goto('http://localhost:3001');
     await page.waitForLoadState('domcontentloaded');
 

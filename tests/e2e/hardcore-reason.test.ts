@@ -69,6 +69,18 @@ test.describe('Hardcore death cause', () => {
   });
 
   test('restart after a Hardcore stack crash clears the cause', async ({ page }) => {
+    // POC gem-match (dev/dnd-poc): the rule explodes rows on same-color gem runs, which slows
+    // stack growth — the scripted top-out below would no longer fit the attempt budget. This
+    // spec's subject is "restart clears the death cause", which needs a deterministic death,
+    // so the rule is switched off for it through the same localStorage preference the store
+    // reads at engine init (frontend/src/stores/gameStore.ts GEM_MATCH_KEY).
+    await page.addInitScript(() => {
+      try {
+        localStorage.setItem('neon-tetris.gemMatch', '0');
+      } catch {
+        // Storage may be unavailable; the store falls back to the default (rule on).
+      }
+    });
     // The wall no longer kills, so the death has to come from the stack. Build a two-level ledge:
     // three pieces hard-dropped against the right wall, then two a column and a half to the left.
     // The next piece then walks sideways into the side of the tall column — a real crash. (Piece
