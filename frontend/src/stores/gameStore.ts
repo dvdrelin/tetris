@@ -139,7 +139,7 @@ export const useGameStore = defineStore('game', () => {
       // In solo the rule is on unless the GEM_MATCH_KEY preference says '0'. The callback
       // only feeds particles; the score already landed in the engine.
       onGemMatch: (info) => {
-        spawnGemParticles(info.matches)
+        spawnGemParticles(info.rows, info.matches)
       },
       onGameOver: async (score: number) => {
         try {
@@ -240,17 +240,17 @@ export const useGameStore = defineStore('game', () => {
     }
   }
 
-  // Gem Match cascade feedback (POC): a burst per match in the gem palette. Position is random
-  // across the board — the engine reports counts, not rows, and the POC keeps the feedback
-  // decorative (a row-accurate flash would need the wave rows in the callback).
-  function spawnGemParticles(matches: number) {
-    const count = Math.min(120, matches * 15)
+  // Gem Match cascade feedback (POC): embers rise from the exploded rows in the gem palette.
+  // The engine reports the exploded rows, so the burst sits where the line actually blew.
+  function spawnGemParticles(rows: number[], matches: number) {
+    const count = Math.min(160, Math.max(rows.length, matches) * 12)
     for (let i = 0; i < count; i++) {
+      const row = rows.length ? rows[i % rows.length] : Math.floor(Math.random() * BOARD_HEIGHT)
       particles.value.push({
         x: Math.random() * BOARD_WIDTH * 24,
-        y: Math.random() * BOARD_HEIGHT * 24,
-        vx: (Math.random() - 0.5) * 4,
-        vy: (Math.random() - 0.5) * 4,
+        y: Math.min(BOARD_HEIGHT - 1, row) * 24 + Math.random() * 24,
+        vx: (Math.random() - 0.5) * 3,
+        vy: -1 - Math.random() * 2.5, // embers rise, like sparks from a forge
         life: 1,
         maxLife: 1,
         color: GEM_PARTICLE_COLORS[Math.floor(Math.random() * GEM_PARTICLE_COLORS.length)],

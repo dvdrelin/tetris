@@ -57,6 +57,8 @@ export interface GemMatchInfo {
   matches: number;
   waves: number;
   score: number;
+  // Board rows (pre-explosion coords) that exploded, so the UI can flash/burst them.
+  rows: number[];
 }
 
 export interface GameEngineCallbacks {
@@ -768,6 +770,7 @@ export class GameEngine {
     let waves = 0;
     let totalMatches = 0;
     let totalScore = 0;
+    const explodedRows: number[] = [];
     for (;;) {
       // The cross-piece filter applies to the first wave (the one the lock caused); cascade
       // waves re-scan the shifted board with the plain rule.
@@ -783,9 +786,10 @@ export class GameEngine {
       totalMatches += wave.matches.length;
       totalScore += points;
       this.score += points;
+      explodedRows.push(...wave.rows);
     }
     if (totalMatches > 0) {
-      this.callbacks.onGemMatch?.({ matches: totalMatches, waves, score: totalScore });
+      this.callbacks.onGemMatch?.({ matches: totalMatches, waves, score: totalScore, rows: explodedRows });
     }
   }
 

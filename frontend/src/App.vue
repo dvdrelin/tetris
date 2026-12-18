@@ -112,19 +112,22 @@ export default defineComponent({
       const w = window.innerWidth
       const h = window.innerHeight
 
+      // Relic theme (DnD POC): warm forge embers rising instead of the cold cosmic drift.
+      const ember = gameStore.dndArt
+
       bgParticles = []
       for (let i = 0; i < PARTICLE_COUNT; i++) {
         bgParticles.push({
           x: Math.random() * w,
           y: Math.random() * h,
-          vx: (Math.random() - 0.5) * 0.25,
-          vy: (Math.random() - 0.5) * 0.25,
+          vx: (Math.random() - 0.5) * (ember ? 0.4 : 0.25),
+          vy: ember ? -(0.3 + Math.random() * 0.7) : (Math.random() - 0.5) * 0.25,
           size: 0.8 + Math.random() * 2,
           phase: Math.random() * Math.PI * 2, // smooth opacity phase per particle
-          speed: 0.3 + Math.random() * 0.5,   // breathing speed per particle
+          speed: ember ? 0.6 + Math.random() * 0.8 : 0.3 + Math.random() * 0.5, // flicker vs breathe
           alphaMin: 0.08 + Math.random() * 0.12,
           alphaMax: 0.3 + Math.random() * 0.2,
-          hue: Math.random() * 60 + 220, // blues and purples: 220-280
+          hue: ember ? Math.random() * 35 + 18 : Math.random() * 60 + 220, // embers vs blues/purples
         })
       }
 
@@ -194,10 +197,18 @@ export default defineComponent({
     onMounted(() => {
       gameStore.init()
       initBgCanvas()
+      document.documentElement.classList.toggle('dnd-theme', gameStore.dndArt)
     })
 
     onUnmounted(() => {
       stopBgCanvas()
+    })
+
+    // The style toggle re-themes the page: relic chrome class + ambient particles rebuilt.
+    watch(() => gameStore.dndArt, (on) => {
+      document.documentElement.classList.toggle('dnd-theme', on)
+      stopBgCanvas()
+      initBgCanvas()
     })
 
     return {
@@ -250,4 +261,27 @@ body {
   background: #0a0a1a;
   overflow: hidden;
 }
+
+/* Relic theme (DnD POC) under html.dnd-theme: iron panels + gold trim over the neon chrome.
+   !important because the per-component styles are scoped and would otherwise win. */
+html.dnd-theme body { background: #0d0a10; }
+html.dnd-theme #app-root { background: rgba(13, 10, 16, 0.82); }
+html.dnd-theme .hud { background: rgba(22, 17, 27, 0.85) !important; border-color: rgba(255, 215, 0, 0.25) !important; }
+html.dnd-theme .hud-section { background: rgba(13, 10, 16, 0.7) !important; border-color: rgba(255, 215, 0, 0.12) !important; }
+html.dnd-theme .hud-title { color: #b8963e !important; }
+html.dnd-theme .hud-value { color: #ffd700 !important; text-shadow: 0 0 12px rgba(255, 215, 0, 0.4) !important; }
+html.dnd-theme .menu-btn,
+html.dnd-theme .dnd-btn,
+html.dnd-theme .pause-btn,
+html.dnd-theme .start-btn,
+html.dnd-theme .mode-card { border-color: #ffd700 !important; color: #ffd700 !important; }
+html.dnd-theme .key { border-color: rgba(255, 215, 0, 0.4) !important; color: #ffd700 !important; background: rgba(255, 215, 0, 0.08) !important; }
+html.dnd-theme .board-canvas { border-color: #b8963e !important; box-shadow: 0 0 22px rgba(255, 215, 0, 0.15) !important; }
+html.dnd-theme .preview-canvas { background: #16111b !important; }
+html.dnd-theme .title-word { background: linear-gradient(135deg, #ffd700 0%, #ff8c00 50%, #ffd700 100%) !important; -webkit-background-clip: text !important; background-clip: text !important; color: transparent !important; }
+html.dnd-theme .title-line { background: linear-gradient(90deg, transparent, #ffd700, #ff8c00, #ffd700, transparent) !important; }
+html.dnd-theme .start-btn { background: linear-gradient(135deg, #b8963e, #ffd700) !important; color: #1a1206 !important; }
+html.dnd-theme .multiplayer-btn { border-color: #ffd700 !important; color: #ffd700 !important; }
+html.dnd-theme .name-input { border-color: rgba(255, 215, 0, 0.3) !important; color: #ffd700 !important; }
+html.dnd-theme .mode-name { color: #ffd700 !important; }
 </style>

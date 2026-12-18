@@ -5,6 +5,7 @@ import { CELL_COLORS } from '../stores/gameStore'
 import { PieceType } from '@neon-tetris/shared/domain/types'
 import { PIECE_SHAPES, PIECE_COLOR_INDEX } from '@neon-tetris/shared/domain/pieces'
 import { CONTROL_HINTS } from '@neon-tetris/shared/config/control-hints'
+import { drawPieceSprite } from '../engine/dnd-tiles'
 
 // A6: the further a queued piece is from the active one, the more transparent it is.
 const QUEUE_OPACITY = [1, 0.6, 0.35]
@@ -51,10 +52,14 @@ export default defineComponent({
       canvas.width = PREVIEW_SIZE
       canvas.height = PREVIEW_SIZE
 
-      ctx.fillStyle = '#1a1a2e'
+      // DnD relic previews sit on an iron-dark panel; classic keeps the neon panel.
+      ctx.fillStyle = gameStore.dndArt ? '#16111b' : '#1a1a2e'
       ctx.fillRect(0, 0, PREVIEW_SIZE, PREVIEW_SIZE)
 
       const type = pieceType as PieceType | null
+      // DnD mode: the whole tetromino as one sprite from the pack (rot 0, doc 09 §1). Falls back
+      // to the classic per-cell draw until the sprite decodes.
+      if (type && gameStore.dndArt && drawPieceSprite(ctx, type, 2, 2, PREVIEW_SIZE - 4, PREVIEW_SIZE - 4)) return
       const shape = type ? PIECE_SHAPES[type]?.[0] : null
       if (!shape) return
 
@@ -111,6 +116,8 @@ export default defineComponent({
     // flush: 'post' so the v-for canvases exist before they are drawn into.
     onMounted(renderPreviews)
     watch(previewKey, renderPreviews, { flush: 'post' })
+    // The style toggle must repaint the previews too (queue/hold did not change).
+    watch(() => gameStore.dndArt, renderPreviews, { flush: 'post' })
 
     // C2: one button driven by isPaused (⏸ while playing, ▶ while paused). The old pair was
     // unreachable: the ▶ branch sat behind `v-else-if` of a condition that was already false.

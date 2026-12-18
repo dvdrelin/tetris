@@ -63,3 +63,51 @@ export function drawDndTile(
   ctx.drawImage(img, x, y, size, size)
   return true
 }
+
+// Full tetromino sprites (rot 0, cropped to outline, doc 09 §1) for HUD previews and ghost.
+const PIECE_FILES: Record<string, string> = {
+  I: '/assets/board/dnd/piece_I.png',
+  O: '/assets/board/dnd/piece_O.png',
+  T: '/assets/board/dnd/piece_T.png',
+  S: '/assets/board/dnd/piece_S.png',
+  Z: '/assets/board/dnd/piece_Z.png',
+  J: '/assets/board/dnd/piece_J.png',
+  L: '/assets/board/dnd/piece_L.png',
+}
+
+const pieceImages: Record<string, HTMLImageElement> = {}
+
+function ensurePieceSprite(type: string): HTMLImageElement | null {
+  if (typeof Image === 'undefined') return null
+  const file = PIECE_FILES[type]
+  if (!file) return null
+  let img = pieceImages[type]
+  if (!img) {
+    img = new Image()
+    img.src = file
+    pieceImages[type] = img
+  }
+  if (!img.complete || img.naturalWidth === 0) return null
+  return img
+}
+
+/**
+ * Draw a whole tetromino sprite scaled to fit the box (aspect preserved, centered). Returns
+ * false while the sprite is not decoded so the caller keeps the classic preview.
+ */
+export function drawPieceSprite(
+  ctx: CanvasRenderingContext2D,
+  type: string,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+): boolean {
+  const img = ensurePieceSprite(type)
+  if (!img) return false
+  const scale = Math.min(w / img.naturalWidth, h / img.naturalHeight)
+  const dw = img.naturalWidth * scale
+  const dh = img.naturalHeight * scale
+  ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh)
+  return true
+}

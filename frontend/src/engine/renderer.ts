@@ -47,11 +47,19 @@ export function render(ctx: CanvasRenderingContext2D, state: RenderState, width:
   if (state.dndTiles) ensureDndTilesLoaded()
 
   // Clear
-  ctx.fillStyle = '#0a0a1a'
+  // DnD relic-iron backdrop vs classic deep space (same toggle as the tiles).
+  if (useDndTiles) {
+    const grad = ctx.createLinearGradient(0, 0, 0, height)
+    grad.addColorStop(0, '#16111b')
+    grad.addColorStop(1, '#0d0a10')
+    ctx.fillStyle = grad
+  } else {
+    ctx.fillStyle = '#0a0a1a'
+  }
   ctx.fillRect(0, 0, width, height)
 
   // Grid
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)'
+  ctx.strokeStyle = useDndTiles ? 'rgba(255, 215, 0, 0.08)' : 'rgba(255, 255, 255, 0.05)'
   ctx.lineWidth = 1
   for (let y = 0; y < 20; y++) {
     for (let x = 0; x < 10; x++) {
@@ -87,6 +95,8 @@ export function render(ctx: CanvasRenderingContext2D, state: RenderState, width:
         if (currentPiece.shape[r][c]) {
           const x = (currentPos!.x + c) * CELL_SIZE
           const y = (ghostY + r) * CELL_SIZE
+          // DnD: ghost cells are tiles at low alpha (respects rotation); classic: neon outline.
+          if (useDndTiles && drawDndTile(ctx, currentPiece.colors[r][c], x, y, CELL_SIZE)) continue
           const color = getCellStyle(currentPiece.colors[r][c])
           ctx.strokeStyle = color.backgroundColor
           ctx.lineWidth = 2

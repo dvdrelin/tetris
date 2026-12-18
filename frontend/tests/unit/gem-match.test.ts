@@ -256,7 +256,7 @@ describe('GameEngine gem-match integration (POC, owner-tuned)', () => {
     const before = engine.getGameState().score;
     engine.handleCommand({ type: CommandType.HardDrop });
     const state = engine.getGameState();
-    expect(gemEvents).toEqual([{ matches: 1, waves: 1, score: GEM_MATCH_SCORE_PER_MATCH }]);
+    expect(gemEvents).toEqual([{ matches: 1, waves: 1, score: GEM_MATCH_SCORE_PER_MATCH, rows: [19] }]);
     expect(state.score).toBe(before + 18 * 20 + GEM_MATCH_SCORE_PER_MATCH);
     // Row 19 exploded; J's single top cell (row 18) collapses into the freed bottom row.
     expect(state.board.flat().filter((c) => c.value !== 0)).toHaveLength(1);
