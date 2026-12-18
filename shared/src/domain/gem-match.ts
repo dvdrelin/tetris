@@ -12,6 +12,16 @@ import { Cell } from './types';
 
 export type GemColor = 'blue' | 'green' | 'red' | 'purple';
 
+// Минимальная длина дорожки. Док 09 §4.1 говорит «три и более», но владелец POC поднял порог
+// до 4 и добавил cross-piece требование (см. findGemMatches); число живёт здесь, баланс уедет
+// в 02_GAME_CONFIG.json.
+export const GEM_MATCH_MIN_RUN = 4;
+
+// Ключ клетки для множеств координат.
+export function cellKey(x: number, y: number): string {
+  return `${x},${y}`;
+}
+
 // Индекс цвета клетки -> gem-цвет. Таблица дока 09 §1: I/J — синий сапфир, O/S — зелёный
 // изумруд, Z/L — красный рубин, T — фиолетовый аметист.
 export const GEM_OF_COLOR_INDEX: Record<number, GemColor> = {
@@ -59,8 +69,18 @@ function gemAt(cells: Cell[][], x: number, y: number): GemColor | null {
  * направлении дорожки имеет другой цвет), поэтому дорожка из 4 клеток даёт одно совпадение, а
  * не два по три. Пересечения разных дорожек допустимы: каждое считается отдельно (§4.3 —
  * взрываются все затронутые ряды).
+ *
+ * `minRun` — порог длины дорожки (по умолчанию GEM_MATCH_MIN_RUN). `excludeSelf` — набор ключей
+ * клеток только что поставленной фигуры: совпадение, целиком состоящее из этих клеток, НЕ
+ * засчитывается (cross-piece требование владельца). Это убирает само-взрывы, когда геометрия
+ * одной фигуры (I=4, T/J/L=3) сама по себе даёт дорожку; бонус остаётся за выравниванием
+ * между разными фигурами.
  */
-export function findGemMatches(cells: Cell[][]): GemMatch[] {
+export function findGemMatches(
+  cells: Cell[][],
+  minRun: number = GEM_MATCH_MIN_RUN,
+  excludeSelf?: Set<string>,
+): GemMatch[] {
   const matches: GemMatch[] = [];
   const height = cells.length;
   if (height === 0) return matches;
@@ -82,7 +102,9 @@ export function findGemMatches(cells: Cell[][]): GemMatch[] {
           cx += dx;
           cy += dy;
         }
-        if (run.length < 3) continue;
+        if (run.length < minRun) continue;
+        // Cross-piece: совпадение из одних клеток поставленной фигуры не считается.
+        if (excludeSelf && run.every((c) => excludeSelf.has(cellKey(c.x, c.y)))) continue;
         const middle = run[Math.floor((run.length - 1) / 2)];
         matches.push({ color, row: middle.y, cells: run });
       }
@@ -102,8 +124,12 @@ export interface GemWave {
 }
 
 /** null — совпадений нет (каскад окончен). */
-export function planGemWave(cells: Cell[][]): GemWave | null {
-  const matches = findGemMatches(cells);
+export function planGemWave(
+  cells: Cell[][],
+  minRun: number = GEM_MATCH_MIN_RUN,
+  excludeSelf?: Set<string>,
+): GemWave | null {
+  const matches = findGemMatches(cells, minRun, excludeSelf);
   if (matches.length === 0) return null;
   const rows = [...new Set(matches.map((m) => m.row))].sort((a, b) => a - b);
   return { matches, rows };

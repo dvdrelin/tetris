@@ -1,20 +1,21 @@
 /**
- * Gem Match POC (design.game/09_DND_ART_AND_GEM_RULES.md §4): the bonus rule scans the locked
- * board for runs of 3+ same-color gems (horizontal / vertical / both diagonals), explodes the
- * row of the run's middle cell in cascade waves, and pays +50 per match times the wave number.
+ * Gem Match POC (design.game/09_DND_ART_AND_GEM_RULES.md §4), owner-tuned rules:
+ *  - min run length is 4 (GEM_MATCH_MIN_RUN), not the doc's 3;
+ *  - cross-piece: a match made only of the piece just locked is NOT counted, so a lone I/T/J/L
+ *    no longer self-explodes; the bonus stays for alignments between different pieces.
  *
- * These tests pin the rule as specified: direction coverage, maximal-run counting (a 4-run is
- * one match, not two), middle-row choice, deduplicated rows per wave, BoardManager.clearRows
- * collapse semantics, the engine integration (opt-in flag, score, callback, untouched combo/
- * linesCleared) and the default-off behavior that keeps MP replay vanilla.
+ * These tests pin both conditions, the cascade, clearRows collapse semantics, and the engine
+ * integration (regression: lone piece does not explode; positive: a cross-piece 4-run does).
  */
 import { BoardManager } from '@neon-tetris/shared/domain/board';
 import {
   findGemMatches,
   planGemWave,
   gemWaveScore,
+  cellKey,
   GEM_OF_COLOR_INDEX,
   GEM_MATCH_SCORE_PER_MATCH,
+  GEM_MATCH_MIN_RUN,
 } from '@neon-tetris/shared/domain/gem-match';
 import { GameEngine } from '@neon-tetris/shared/engine/game-engine';
 import { PIECE_SHAPES, buildPiece } from '@neon-tetris/shared/domain/pieces';
@@ -24,10 +25,11 @@ import { CommandType } from '@neon-tetris/shared/cqrs/commands';
 const W = 10;
 const H = 20;
 
-// Color indexes of PIECE_COLOR_INDEX: 1=I, 2=O, 3=T, 4=S, 5=Z, 6=J, 7=L.
-const BLUE = 1; // I / J — sapphire
-const RED = 5;  // Z / L — ruby
-const PURPLE = 3; // T — amethyst
+// PIECE_COLOR_INDEX values; gem colors: 1(I)=blue, 6(J)=blue, 3(T)=purple, 5(Z)=red.
+const I_BLUE = 1;
+const J_BLUE = 6;
+const RED = 5;
+const PURPLE = 3;
 
 function board(): BoardManager {
   return new BoardManager(W, H);
@@ -37,97 +39,80 @@ function paint(b: BoardManager, cells: [number, number][], color: number): void 
   for (const [x, y] of cells) b.setCell(x, y, color, true);
 }
 
-describe('findGemMatches', () => {
+describe('findGemMatches (min run 4)', () => {
   test('empty board has no matches', () => {
     expect(findGemMatches(board().getCells())).toEqual([]);
   });
 
-  test('horizontal run of 3 is one match in its row', () => {
+  test('threshold is 4: a run of 3 never matches', () => {
     const b = board();
     paint(b, [[3, 19], [4, 19], [5, 19]], RED);
-    const matches = findGemMatches(b.getCells());
-    expect(matches).toHaveLength(1);
-    expect(matches[0]).toMatchObject({ color: 'red', row: 19 });
-    expect(matches[0].cells).toHaveLength(3);
-  });
-
-  test('vertical run of 3 explodes the middle cell row', () => {
-    const b = board();
-    paint(b, [[5, 16], [5, 17], [5, 18]], BLUE);
-    const matches = findGemMatches(b.getCells());
-    expect(matches).toHaveLength(1);
-    expect(matches[0]).toMatchObject({ color: 'blue', row: 17 });
-  });
-
-  test('diagonal up-right run of 3 counts (doc 09 §4.1)', () => {
-    const b = board();
-    // (2,17) -> (3,16) -> (4,15): dx=+1, dy=-1. Middle cell (3,16) -> row 16.
-    paint(b, [[2, 17], [3, 16], [4, 15]], RED);
-    const matches = findGemMatches(b.getCells());
-    expect(matches).toHaveLength(1);
-    expect(matches[0]).toMatchObject({ color: 'red', row: 16 });
-  });
-
-  test('diagonal down-right run of 3 counts (doc 09 §4.1)', () => {
-    const b = board();
-    // (2,15) -> (3,16) -> (4,17): dx=+1, dy=+1. Middle cell (3,16) -> row 16.
-    paint(b, [[2, 15], [3, 16], [4, 17]], BLUE);
-    const matches = findGemMatches(b.getCells());
-    expect(matches).toHaveLength(1);
-    expect(matches[0]).toMatchObject({ color: 'blue', row: 16 });
-  });
-
-  test('run of 2 never matches', () => {
-    const b = board();
-    paint(b, [[3, 19], [4, 19]], RED);
     expect(findGemMatches(b.getCells())).toEqual([]);
+    expect(GEM_MATCH_MIN_RUN).toBe(4);
   });
 
-  test('a run of 4 is ONE match, not two overlapping runs of 3', () => {
+  test('horizontal run of 4 is one match in its row', () => {
     const b = board();
     paint(b, [[3, 19], [4, 19], [5, 19], [6, 19]], RED);
     const matches = findGemMatches(b.getCells());
     expect(matches).toHaveLength(1);
+    expect(matches[0]).toMatchObject({ color: 'red', row: 19 });
     expect(matches[0].cells).toHaveLength(4);
-    // Middle of a 4-run: floor((4-1)/2) = index 1 -> cell (4,19), row 19.
-    expect(matches[0].row).toBe(19);
+  });
+
+  test('vertical run of 4 explodes the middle cell row', () => {
+    const b = board();
+    paint(b, [[5, 16], [5, 17], [5, 18], [5, 19]], PURPLE);
+    const matches = findGemMatches(b.getCells());
+    expect(matches).toHaveLength(1);
+    // Middle of a 4-run: floor((4-1)/2)=1 -> second cell (5,17).
+    expect(matches[0].row).toBe(17);
+  });
+
+  test('diagonal run of 4 counts', () => {
+    const b = board();
+    paint(b, [[2, 16], [3, 17], [4, 18], [5, 19]], RED);
+    const matches = findGemMatches(b.getCells());
+    expect(matches).toHaveLength(1);
+    expect(matches[0].cells).toHaveLength(4);
+  });
+
+  test('a run of 5 is ONE match, not two overlapping runs', () => {
+    const b = board();
+    paint(b, [[3, 19], [4, 19], [5, 19], [6, 19], [7, 19]], RED);
+    const matches = findGemMatches(b.getCells());
+    expect(matches).toHaveLength(1);
+    expect(matches[0].cells).toHaveLength(5);
   });
 
   test('alternating colors break the run', () => {
     const b = board();
-    paint(b, [[3, 19], [5, 19]], RED);
-    paint(b, [[4, 19]], BLUE);
+    paint(b, [[3, 19], [4, 19], [5, 19], [6, 19]], RED);
+    paint(b, [[5, 19]], PURPLE);
     expect(findGemMatches(b.getCells())).toEqual([]);
   });
 
-  test('empty cells do not participate (doc 09 §4.1)', () => {
+  test('empty cells do not participate', () => {
     const b = board();
-    // Same gem color in a row but with a gap: no run reaches 3.
-    paint(b, [[3, 19], [4, 19], [6, 19]], RED);
+    paint(b, [[3, 19], [4, 19], [6, 19], [7, 19]], RED); // gap at 5
     expect(findGemMatches(b.getCells())).toEqual([]);
   });
 
-  test('runs of different colors and directions count independently', () => {
+  test('cross-piece: a run made only of the locked piece is excluded', () => {
     const b = board();
-    // A shared cell can hold only one color, so crossing runs cannot both complete; what
-    // matters is that independent runs (different colors, different directions, not touching)
-    // are all found: horizontal red in row 17 and vertical blue in column 7.
-    paint(b, [[3, 17], [4, 17], [5, 17]], RED);
-    paint(b, [[7, 15], [7, 16], [7, 17]], BLUE);
-    const matches = findGemMatches(b.getCells());
-    expect(matches).toHaveLength(2);
-    expect(matches.map((m) => m.color).sort()).toEqual(['blue', 'red']);
+    paint(b, [[3, 19], [4, 19], [5, 19], [6, 19]], RED);
+    const self = new Set(['3,19', '4,19', '5,19', '6,19']);
+    expect(findGemMatches(b.getCells(), undefined, self)).toEqual([]);
   });
 
-  test('two runs in the same row are two matches on ONE row', () => {
+  test('cross-piece: a run that includes a pre-existing cell is counted', () => {
     const b = board();
-    paint(b, [[1, 19], [2, 19], [3, 19]], RED);
-    paint(b, [[6, 19], [7, 19], [8, 19]], RED);
-    const matches = findGemMatches(b.getCells());
-    expect(matches).toHaveLength(2);
-    const wave = planGemWave(b.getCells())!;
-    // Deduplicated: row 19 explodes once even though two matches hit it (§4.3).
-    expect(wave.rows).toEqual([19]);
+    // Pre-existing cell at (3,19); the locked piece contributes (4..6,19).
+    paint(b, [[3, 19], [4, 19], [5, 19], [6, 19]], RED);
+    const self = new Set(['4,19', '5,19', '6,19']);
+    const matches = findGemMatches(b.getCells(), undefined, self);
+    expect(matches).toHaveLength(1);
+    expect(matches[0].cells).toHaveLength(4);
   });
 
   test('gem colors follow the doc 09 §1 table', () => {
@@ -139,73 +124,65 @@ describe('findGemMatches', () => {
     expect(GEM_OF_COLOR_INDEX[6]).toBe('blue');   // J
     expect(GEM_OF_COLOR_INDEX[7]).toBe('red');    // L
   });
+
+  test('cellKey is x,y', () => {
+    expect(cellKey(3, 19)).toBe('3,19');
+  });
 });
 
-describe('planGemWave and scoring', () => {
+describe('planGemWave, cascade and scoring', () => {
   test('no matches -> null wave', () => {
     const b = board();
     paint(b, [[3, 19]], RED);
     expect(planGemWave(b.getCells())).toBeNull();
   });
 
-  test('cascade: exploding one row completes a vertical run (doc 09 §4.2)', () => {
+  test('cascade: exploding one row completes a vertical run of 4', () => {
     const b = board();
-    // Row 18: horizontal red run at x=0..2 (the first wave explodes row 18).
-    paint(b, [[0, 18], [1, 18], [2, 18]], RED);
-    // Column 5: blue at rows 16,17 and 19 — broken by the empty (5,18) cell, so it is NOT a
-    // match yet. After row 18 explodes, rows 16/17 shift to 17/18 and the run closes at 19.
-    paint(b, [[5, 16], [5, 17], [5, 19]], BLUE);
+    // Row 18: horizontal red run of 4 at x=0..3 (wave 1 explodes row 18).
+    paint(b, [[0, 18], [1, 18], [2, 18], [3, 18]], RED);
+    // Column 5: purple at rows 15,16,17 and 19 — broken by the empty (5,18), so NOT a match yet.
+    paint(b, [[5, 15], [5, 16], [5, 17], [5, 19]], PURPLE);
 
     const wave1 = planGemWave(b.getCells())!;
     expect(wave1.matches).toHaveLength(1);
     expect(wave1.rows).toEqual([18]);
     b.clearRows(wave1.rows);
 
+    // After row 18 explodes, purple 15/16/17 shift to 16/17/18 and join 19 -> vertical 4-run.
     const wave2 = planGemWave(b.getCells())!;
     expect(wave2.matches).toHaveLength(1);
-    expect(wave2.matches[0]).toMatchObject({ color: 'blue', row: 18 });
-    expect(wave2.rows).toEqual([18]);
+    expect(wave2.matches[0]).toMatchObject({ color: 'purple', row: 17 });
     b.clearRows(wave2.rows);
 
     expect(planGemWave(b.getCells())).toBeNull();
-
-    // Doc 09 §4.5 proposal: +50 per match, multiplied by the wave number.
     expect(gemWaveScore(wave1, 1)).toBe(GEM_MATCH_SCORE_PER_MATCH);
     expect(gemWaveScore(wave2, 2)).toBe(GEM_MATCH_SCORE_PER_MATCH * 2);
-    expect(gemWaveScore(wave1, 1) + gemWaveScore(wave2, 2)).toBe(150);
   });
 });
 
 describe('BoardManager.clearRows', () => {
   test('explodes a NOT-full row and collapses the stack down', () => {
     const b = board();
-    // Row 19: red run plus one stray block elsewhere in the row (the row is not full).
     paint(b, [[3, 19], [4, 19], [5, 19], [8, 19]], RED);
-    // Row 18: a block that must fall into row 19 after the explosion.
-    paint(b, [[0, 18]], BLUE);
-
+    paint(b, [[0, 18]], PURPLE);
     const removed = b.clearRows([19]);
     expect(removed).toBe(1);
     const snapshot = b.getSnapshot();
-    // Old row 18 became the new bottom row.
-    expect(snapshot[19][0]).toBe(BLUE);
-    // Everything else in the new bottom row is empty; the old row 19 is gone.
+    expect(snapshot[19][0]).toBe(PURPLE);
     expect(snapshot[19].filter((v) => v !== 0)).toHaveLength(1);
-    // The top row is fresh empty space.
     expect(snapshot[0].every((v) => v === 0)).toBe(true);
   });
 
   test('removes several rows at once, keeping relative order', () => {
     const b = board();
     paint(b, [[0, 19]], RED);
-    paint(b, [[1, 18]], BLUE);
-    paint(b, [[2, 17]], PURPLE);
+    paint(b, [[1, 18]], PURPLE);
+    paint(b, [[2, 17]], I_BLUE);
     const removed = b.clearRows([17, 19]);
     expect(removed).toBe(2);
     const snapshot = b.getSnapshot();
-    // Kept rows: 0..16 and 18 (17 and 19 exploded), two empty rows added on top. So old row 18
-    // (blue) becomes the new bottom row 19, old rows 0..16 shift to 2..18, row 1 is fresh space.
-    expect(snapshot[19][1]).toBe(BLUE);
+    expect(snapshot[19][1]).toBe(PURPLE);
     expect(snapshot[18].every((v) => v === 0)).toBe(true);
     expect(snapshot[1].every((v) => v === 0)).toBe(true);
   });
@@ -220,13 +197,10 @@ describe('BoardManager.clearRows', () => {
   });
 });
 
-describe('GameEngine gem-match integration (POC)', () => {
-  // Scripted (T first), the same pattern as hardcore-death-reasons.test.ts: the T piece at
-  // rotation 0 carries its 3 amethyst cells in shape row 1, so a hard drop onto an empty board
-  // locks a horizontal purple run of exactly 3 — the minimum gem match.
-  function createEngine(gemMatch: boolean) {
+describe('GameEngine gem-match integration (POC, owner-tuned)', () => {
+  function createEngine(gemMatch: boolean, firstPiece: PieceType) {
     let index = 0;
-    const script = [PieceType.T, PieceType.S, PieceType.Z, PieceType.J, PieceType.L, PieceType.I, PieceType.O];
+    const script = [firstPiece, PieceType.S, PieceType.Z, PieceType.J, PieceType.L, PieceType.I, PieceType.O];
     const gemEvents: { matches: number; waves: number; score: number }[] = [];
     const engine = new GameEngine(
       {
@@ -248,8 +222,8 @@ describe('GameEngine gem-match integration (POC)', () => {
     return { engine, gemEvents };
   }
 
-  function forceT(engine: GameEngine, x: number, y: number) {
-    (engine as any).currentPiece = buildPiece(PieceType.T, PIECE_SHAPES[PieceType.T][0]);
+  function force(engine: GameEngine, type: PieceType, x: number, y: number) {
+    (engine as any).currentPiece = buildPiece(type, PIECE_SHAPES[type][0]);
     (engine as any).currentRotation = { index: 0 };
     (engine as any).currentPos = { x, y };
     (engine as any)._isRunning = true;
@@ -257,42 +231,43 @@ describe('GameEngine gem-match integration (POC)', () => {
     (engine as any)._isPaused = false;
   }
 
-  test('opt-in: a hard drop that locks a run of 3 pays +50 and explodes the row', () => {
-    const { engine, gemEvents } = createEngine(true);
-    forceT(engine, 3, 0);
-    const scoreBefore = engine.getGameState().score;
+  test('regression: a lone I-piece does NOT self-explode (cross-piece)', () => {
+    const { engine, gemEvents } = createEngine(true, PieceType.I);
+    force(engine, PieceType.I, 3, 0);
+    const before = engine.getGameState().score;
     engine.handleCommand({ type: CommandType.HardDrop });
-
-    // Hard drop from y=0 to y=18: 18 rows * 20 points. The T's bounding box has an empty
-    // bottom shape row, so its 3 purple cells land in shape row 1 = board row 19 (the floor).
-    // That run explodes for +50; the row was NOT full, so no line-clear score and no combo.
     const state = engine.getGameState();
-    expect(state.score).toBe(scoreBefore + 18 * 20 + GEM_MATCH_SCORE_PER_MATCH);
-    expect(state.linesCleared).toBe(0);
-    expect(state.combo).toBe(0);
-    expect(gemEvents).toEqual([{ matches: 1, waves: 1, score: GEM_MATCH_SCORE_PER_MATCH }]);
-    // The explosion took row 19 (the run). The T's single top cell (row 18) collapses into the
-    // freed bottom row — exactly one purple cell is left, no second match can form from one cell.
-    // getGameState() transports Cell objects (the store flattens them to numbers for the DTO).
-    const flat = state.board.flat().map((cell) => cell.value).filter((v) => v !== 0);
-    expect(flat).toEqual([PURPLE]);
-    expect(state.board[19][4].value).toBe(PURPLE);
+    // I lands as a horizontal 4-run but it is entirely the locked piece -> excluded.
+    expect(gemEvents).toHaveLength(0);
+    expect(state.score).toBe(before + 18 * 20);
+    expect(state.board.flat().filter((c) => c.value !== 0)).toHaveLength(4);
   });
 
-  test('default (no flag): the rule stays off and the run sits on the board', () => {
-    const { engine, gemEvents } = createEngine(false);
-    forceT(engine, 3, 0);
-    const scoreBefore = engine.getGameState().score;
+  test('positive: a cross-piece 4-run explodes and pays +50', () => {
+    const { engine, gemEvents } = createEngine(true, PieceType.J);
+    // Pre-place three blue cells at row 19, x=0..2 (old cells).
+    const mgr = (engine as any).boardManager as BoardManager;
+    mgr.setCell(0, 19, I_BLUE, true);
+    mgr.setCell(1, 19, I_BLUE, true);
+    mgr.setCell(2, 19, I_BLUE, true);
+    // J is also blue; dropped at x=3 its bottom row lands at row 19 x=3..5, completing a
+    // horizontal blue run of 6 that includes old cells -> cross-piece satisfied, run >= 4.
+    force(engine, PieceType.J, 3, 0);
+    const before = engine.getGameState().score;
     engine.handleCommand({ type: CommandType.HardDrop });
-
     const state = engine.getGameState();
-    // Only the hard-drop points: no gem bonus, no explosion.
-    expect(state.score).toBe(scoreBefore + 18 * 20);
+    expect(gemEvents).toEqual([{ matches: 1, waves: 1, score: GEM_MATCH_SCORE_PER_MATCH }]);
+    expect(state.score).toBe(before + 18 * 20 + GEM_MATCH_SCORE_PER_MATCH);
+    // Row 19 exploded; J's single top cell (row 18) collapses into the freed bottom row.
+    expect(state.board.flat().filter((c) => c.value !== 0)).toHaveLength(1);
+  });
+
+  test('default (no flag): the rule stays off', () => {
+    const { engine, gemEvents } = createEngine(false, PieceType.J);
+    force(engine, PieceType.J, 3, 0);
+    const before = engine.getGameState().score;
+    engine.handleCommand({ type: CommandType.HardDrop });
     expect(gemEvents).toHaveLength(0);
-    // The purple run is still there — the vanilla behavior every MP consumer relies on.
-    const row = state.board[19];
-    expect(row[3].value).toBe(PURPLE);
-    expect(row[4].value).toBe(PURPLE);
-    expect(row[5].value).toBe(PURPLE);
+    expect(engine.getGameState().score).toBe(before + 18 * 20);
   });
 });

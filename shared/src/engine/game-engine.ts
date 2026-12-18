@@ -4,7 +4,7 @@ import {
 } from '../domain/types';
 import { BoardManager } from '../domain/board';
 import { PieceFactoryProvider, PIECE_SHAPES, buildPiece } from '../domain/pieces';
-import { planGemWave, gemWaveScore } from '../domain/gem-match';
+import { planGemWave, gemWaveScore, cellKey } from '../domain/gem-match';
 import {
   AnyCommand, CommandType, MoveCommand, StartGameCommand, InsertGarbageCommand
 } from '../cqrs/commands';
@@ -697,8 +697,22 @@ export class GameEngine {
     // the locked board for gem matches and explode their rows in cascade waves. The rule pays
     // score only: combo/linesCleared/level stay on the normal line-clear axis, and the
     // onPieceLocked payload below keeps its vanilla linesCleared (protocol unchanged).
+    // Cross-piece (owner POC): a match made only of the piece just locked is not counted, so a
+    // lone I/T/J/L no longer self-explodes; the bonus stays for alignments between pieces.
     if (this.gemMatchEnabled) {
-      this.resolveGemMatches();
+      const selfCells = new Set<string>();
+      for (let r = 0; r < placedPiece.shape.length; r++) {
+        for (let c = 0; c < placedPiece.shape[r].length; c++) {
+          if (placedPiece.shape[r][c]) {
+            const bx = placedPos.x + c;
+            const by = placedPos.y + r;
+            if (by >= 0 && by < this.height && bx >= 0 && bx < this.width) {
+              selfCells.add(cellKey(bx, by));
+            }
+          }
+        }
+      }
+      this.resolveGemMatches(selfCells);
     }
 
     // MP block A: the lock is a protocol event. The client store (reporting `piece_lock`) and
@@ -750,12 +764,18 @@ export class GameEngine {
    * wave number (doc 09 §4.5 proposal). The board snapshot handed to the planner is the live one;
    * clearRows rebuilds it in place, exactly like clearLines does for full rows.
    */
-  private resolveGemMatches(): void {
+  private resolveGemMatches(selfCells: Set<string>): void {
     let waves = 0;
     let totalMatches = 0;
     let totalScore = 0;
     for (;;) {
-      const wave = planGemWave(this.boardManager.getCells());
+      // The cross-piece filter applies to the first wave (the one the lock caused); cascade
+      // waves re-scan the shifted board with the plain rule.
+      const wave = planGemWave(
+        this.boardManager.getCells(),
+        undefined,
+        waves === 0 ? selfCells : undefined,
+      );
       if (wave === null) break;
       waves++;
       this.boardManager.clearRows(wave.rows);
