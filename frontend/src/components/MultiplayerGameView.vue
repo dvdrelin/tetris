@@ -246,6 +246,9 @@ export default defineComponent({
         isGameOver: s.isGameOver,
         overReason: s.overReason,
         score: s.score,
+        // DnD art is a single-player POC (design.game/09): the MP boards stay on the classic
+        // neon style until the pack is approved for the whole game.
+        dndTiles: false,
       }
       render(ctx, rs, canvas.width, canvas.height)
     }

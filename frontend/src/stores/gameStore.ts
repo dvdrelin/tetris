@@ -10,6 +10,43 @@ const CELL_SIZE = 24
 const BOARD_WIDTH = GAME_CONFIG.boardWidth
 const BOARD_HEIGHT = GAME_CONFIG.boardHeight
 
+// DnD art POC (design.game/09 §1): the board style is a player preference, remembered like the
+// player name (C4). Default is the classic neon style — the pack is a POC, not the new look.
+export const DND_ART_KEY = 'neon-tetris.dndArt'
+
+// Gem Match POC (design.game/09 §4): the rule is ON by default in single-player. The key is read
+// once at engine init (the engine is constructed in init() and lives across games): E2E specs
+// that need vanilla top-out timing switch it off via an init script (tests/e2e/
+// hardcore-reason.test.ts). No UI toggle in the POC — flip the key and reload.
+export const GEM_MATCH_KEY = 'neon-tetris.gemMatch'
+
+function loadGemMatch(): boolean {
+  try {
+    return localStorage.getItem(GEM_MATCH_KEY) !== '0'
+  } catch {
+    return true
+  }
+}
+
+function loadDndArt(): boolean {
+  try {
+    return localStorage.getItem(DND_ART_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function saveDndArt(enabled: boolean): void {
+  try {
+    localStorage.setItem(DND_ART_KEY, enabled ? '1' : '0')
+  } catch {
+    // Persistence is best-effort, same rule as player-name.ts.
+  }
+}
+
+// Gem Match POC palette (doc 09 §1): gem colors for the cascade particles.
+const GEM_PARTICLE_COLORS = ['#3B82F6', '#22C55E', '#EF4444', '#A855F7', '#FFD700']
+
 export interface GameStateDTO {
   board: number[][]
   boardWidth: number
@@ -76,11 +113,17 @@ export const useGameStore = defineStore('game', () => {
   const particles = ref<Particle[]>([])
   // C4: the name is typed by the player (MenuView) and remembered in localStorage.
   const playerName = ref<string>(loadPlayerName())
+  // DnD art POC: board style toggle, persisted like the name.
+  const dndArt = ref<boolean>(loadDndArt())
 
   // One place to persist the name: every writer (the menu field, tests) goes through the same
   // normalization and the same storage write.
   watch(playerName, (name) => {
     playerName.value = savePlayerName(name)
+  })
+
+  watch(dndArt, (enabled) => {
+    saveDndArt(enabled)
   })
 
   let engineInstance: GameEngine | null = null
@@ -90,6 +133,13 @@ export const useGameStore = defineStore('game', () => {
       onStateChange: () => { updateState() },
       onLineClear: (count, combo) => {
         spawnParticles(count, combo)
+      },
+      // Gem Match POC (design.game/09 §4): the rule is single-player only — MP engines
+      // (multiplayerStore, server replay) are constructed without the flag and stay vanilla.
+      // In solo the rule is on unless the GEM_MATCH_KEY preference says '0'. The callback
+      // only feeds particles; the score already landed in the engine.
+      onGemMatch: (info) => {
+        spawnGemParticles(info.rows, info.matches)
       },
       onGameOver: async (score: number) => {
         try {
@@ -116,7 +166,7 @@ export const useGameStore = defineStore('game', () => {
           console.warn('Failed to save score:', e)
         }
       },
-    })
+    }, { gemMatch: loadGemMatch() })
   }
 
   function getEngine(): GameEngine | null {
@@ -190,6 +240,25 @@ export const useGameStore = defineStore('game', () => {
     }
   }
 
+  // Gem Match cascade feedback (POC): embers rise from the exploded rows in the gem palette.
+  // The engine reports the exploded rows, so the burst sits where the line actually blew.
+  function spawnGemParticles(rows: number[], matches: number) {
+    const count = Math.min(160, Math.max(rows.length, matches) * 12)
+    for (let i = 0; i < count; i++) {
+      const row = rows.length ? rows[i % rows.length] : Math.floor(Math.random() * BOARD_HEIGHT)
+      particles.value.push({
+        x: Math.random() * BOARD_WIDTH * 24,
+        y: Math.min(BOARD_HEIGHT - 1, row) * 24 + Math.random() * 24,
+        vx: (Math.random() - 0.5) * 3,
+        vy: -1 - Math.random() * 2.5, // embers rise, like sparks from a forge
+        life: 1,
+        maxLife: 1,
+        color: GEM_PARTICLE_COLORS[Math.floor(Math.random() * GEM_PARTICLE_COLORS.length)],
+        size: 2 + Math.random() * 4,
+      } as Particle)
+    }
+  }
+
   function updateParticles(dt: number) {
     particles.value = particles.value.filter(p => {
       p.x += p.vx * dt * 60
@@ -228,6 +297,12 @@ export const useGameStore = defineStore('game', () => {
   // Pause and resume deliberately share one action (C2): the HUD button and the `P` key both
   // toggle, so they can never disagree about the current state.
 
+  // DnD art POC: one action for the button and any future key binding — the store owns the
+  // preference, GameBoard only reads it into the render state.
+  function toggleDndArt() {
+    dndArt.value = !dndArt.value
+  }
+
   // C5: leaving the play (Esc / «Меню») stops the engine without a game-over report, so an
   // abandoned game never reaches the leaderboard.
   function stopGame() {
@@ -240,6 +315,7 @@ export const useGameStore = defineStore('game', () => {
     gameState,
     particles,
     playerName,
+    dndArt,
     init,
     startGame,
     handleCommand,
@@ -248,6 +324,7 @@ export const useGameStore = defineStore('game', () => {
     getCellBorder,
     getCellText,
     togglePause,
+    toggleDndArt,
     stopGame,
     updateState,
     getEngine,

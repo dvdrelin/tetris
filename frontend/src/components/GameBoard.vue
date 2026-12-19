@@ -32,6 +32,8 @@ export default defineComponent({
         isGameOver: state.isGameOver,
         overReason: state.overReason,
         score: state.score,
+        // DnD art POC (design.game/09 §1): the store owns the preference; this only transports it.
+        dndTiles: gameStore.dndArt,
       }
 
       render(ctx, renderState, canvas.width, canvas.height)

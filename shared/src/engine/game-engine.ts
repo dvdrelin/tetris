@@ -4,6 +4,7 @@ import {
 } from '../domain/types';
 import { BoardManager } from '../domain/board';
 import { PieceFactoryProvider, PIECE_SHAPES, buildPiece } from '../domain/pieces';
+import { planGemWave, gemWaveScore, cellKey } from '../domain/gem-match';
 import {
   AnyCommand, CommandType, MoveCommand, StartGameCommand, InsertGarbageCommand
 } from '../cqrs/commands';
@@ -49,12 +50,24 @@ export interface GarbageInfo {
   pushedOut: number;  // board rows that left the top; >0 counted only if they held locked cells
 }
 
+// One resolved Gem Match cascade (design.game/09 §4, POC): how many matches exploded, how many
+// cascade waves it took and the score they paid. The UI consumes it for particles/banners; the
+// protocol is not touched — gem-match is single-player POC, MP replay stays vanilla.
+export interface GemMatchInfo {
+  matches: number;
+  waves: number;
+  score: number;
+  // Board rows (pre-explosion coords) that exploded, so the UI can flash/burst them.
+  rows: number[];
+}
+
 export interface GameEngineCallbacks {
   onStateChange?: () => void;
   onLineClear?: (count: number, combo: number) => void;
   onGameOver?: (score: number) => void;
   onPieceLocked?: (lock: PieceLockInfo) => void;
   onGarbageInserted?: (info: GarbageInfo) => void;
+  onGemMatch?: (info: GemMatchInfo) => void;
 }
 
 // ===== SRS wall-kick tables =====
@@ -165,10 +178,12 @@ export class GameEngine {
   // rides this number on every `piece_lock` so the server replay applies exactly the rows the
   // real board has — scheduled-but-not-yet-inserted garbage must not appear on the replay board.
   private garbageRowsApplied: number = 0;
+  // Gem Match POC (design.game/09 §4): opt-in bonus rule, off by default (see constructor).
+  private readonly gemMatchEnabled: boolean;
 
   constructor(
     callbacks: GameEngineCallbacks,
-    options?: { seed?: number; pieceFactory?: PieceFactoryProvider },
+    options?: { seed?: number; pieceFactory?: PieceFactoryProvider; gemMatch?: boolean },
   ) {
     this.callbacks = callbacks;
     const config = GAME_CONFIG;
@@ -182,6 +197,10 @@ export class GameEngine {
       options?.pieceFactory ??
       new PieceFactoryProvider(options?.seed !== undefined ? { seed: options.seed } : undefined);
     this.mode = GameMode.Arcade;
+    // Gem Match POC (design.game/09 §4): opt-in rule. Default false keeps every existing
+    // consumer (MP client engine, server replay in matchState) byte-identical: the rule is a
+    // proposal until its numbers land in 02_GAME_CONFIG.json.
+    this.gemMatchEnabled = options?.gemMatch === true;
 
     // Fill the visible queue (A6)
     this.nextQueue = this.fillQueue();
@@ -676,6 +695,28 @@ export class GameEngine {
       this.combo = 0;
     }
 
+    // Gem Match POC (design.game/09 §4.2): after every lock and after normal line clears, scan
+    // the locked board for gem matches and explode their rows in cascade waves. The rule pays
+    // score only: combo/linesCleared/level stay on the normal line-clear axis, and the
+    // onPieceLocked payload below keeps its vanilla linesCleared (protocol unchanged).
+    // Cross-piece (owner POC): a match made only of the piece just locked is not counted, so a
+    // lone I/T/J/L no longer self-explodes; the bonus stays for alignments between pieces.
+    if (this.gemMatchEnabled) {
+      const selfCells = new Set<string>();
+      for (let r = 0; r < placedPiece.shape.length; r++) {
+        for (let c = 0; c < placedPiece.shape[r].length; c++) {
+          if (placedPiece.shape[r][c]) {
+            const bx = placedPos.x + c;
+            const by = placedPos.y + r;
+            if (by >= 0 && by < this.height && bx >= 0 && bx < this.width) {
+              selfCells.add(cellKey(bx, by));
+            }
+          }
+        }
+      }
+      this.resolveGemMatches(selfCells);
+    }
+
     // MP block A: the lock is a protocol event. The client store (reporting `piece_lock`) and
     // the server replay subscribe to the same payload; globalStep numbers it for the session.
     this.globalStep++;
@@ -716,6 +757,40 @@ export class GameEngine {
       case 4: points = config.tetris; break;
     }
     return Math.floor(points * (1 + (combo - 1) * config.comboMultiplier));
+  }
+
+  /**
+   * Gem Match cascade (design.game/09 §4.2): plan waves until no matches remain. Termination is
+   * structural: every wave explodes at least one row holding a locked gem cell, so the locked-cell
+   * count strictly decreases and no wave can repeat forever. Score per wave: +50 × matches ×
+   * wave number (doc 09 §4.5 proposal). The board snapshot handed to the planner is the live one;
+   * clearRows rebuilds it in place, exactly like clearLines does for full rows.
+   */
+  private resolveGemMatches(selfCells: Set<string>): void {
+    let waves = 0;
+    let totalMatches = 0;
+    let totalScore = 0;
+    const explodedRows: number[] = [];
+    for (;;) {
+      // The cross-piece filter applies to the first wave (the one the lock caused); cascade
+      // waves re-scan the shifted board with the plain rule.
+      const wave = planGemWave(
+        this.boardManager.getCells(),
+        undefined,
+        waves === 0 ? selfCells : undefined,
+      );
+      if (wave === null) break;
+      waves++;
+      this.boardManager.clearRows(wave.rows);
+      const points = gemWaveScore(wave, waves);
+      totalMatches += wave.matches.length;
+      totalScore += points;
+      this.score += points;
+      explodedRows.push(...wave.rows);
+    }
+    if (totalMatches > 0) {
+      this.callbacks.onGemMatch?.({ matches: totalMatches, waves, score: totalScore, rows: explodedRows });
+    }
   }
 
   // ====== Collision Detection ======
