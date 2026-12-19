@@ -22,7 +22,6 @@ const BLOCKS = [
   '.start-btn',
   '.leaderboard-btn',
   '[data-testid="menu-multiplayer"]',
-  '.controls',
 ]
 
 async function openMenu(page: Page): Promise<void> {
@@ -55,7 +54,7 @@ for (const [width, height] of VIEWPORTS) {
   })
 }
 
-test('wide window: identity on top, вход/выходы in the left half, клавиши in the right half', async ({ browser }) => {
+test('wide window: identity on top, вход/выходы в одной центрированной колонке', async ({ browser }) => {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
   const page = await ctx.newPage()
   try {
@@ -63,17 +62,13 @@ test('wide window: identity on top, вход/выходы in the left half, кл
     const head = await page.locator('.mode-selector').boundingBox()
     const start = await page.locator('.start-btn').boundingBox()
     const secondary = await page.locator('[data-testid="menu-multiplayer"]').boundingBox()
-    const controls = await page.locator('.controls').boundingBox()
     const middle = 1440 / 2
 
-    // A: карточки режимов под заголовком и во всю ширину (шире любой из колонок).
+    // A: карточки режимов под заголовком.
     expect(head!.y).toBeLessThan(start!.y)
-    // B и D — левая колонка, D под B.
-    expect(start!.x + start!.width / 2).toBeLessThan(middle)
-    expect(secondary!.x + secondary!.width / 2).toBeLessThan(middle)
+    // B и D — одна колонка по центру, D под B.
+    expect(Math.abs(start!.x + start!.width / 2 - middle)).toBeLessThan(200)
     expect(secondary!.y).toBeGreaterThan(start!.y + start!.height)
-    // C — правая колонка.
-    expect(controls!.x + controls!.width / 2).toBeGreaterThan(middle)
   } finally {
     await ctx.close()
   }
@@ -95,7 +90,7 @@ test('wide window: подписи режимов умещаются в одну 
   }
 })
 
-test('narrow window: blocks stack in the readable order A → B → D → C', async ({ browser }) => {
+test('narrow window: blocks stack in the readable order A → B → D', async ({ browser }) => {
   const ctx = await browser.newContext({ viewport: { width: 760, height: 1024 } })
   const page = await ctx.newPage()
   try {
@@ -103,11 +98,9 @@ test('narrow window: blocks stack in the readable order A → B → D → C', as
     const head = await page.locator('.mode-selector').boundingBox()
     const start = await page.locator('.start-btn').boundingBox()
     const secondary = await page.locator('[data-testid="menu-multiplayer"]').boundingBox()
-    const controls = await page.locator('.controls').boundingBox()
 
     expect(head!.y).toBeLessThan(start!.y)
     expect(start!.y).toBeLessThan(secondary!.y)
-    expect(secondary!.y).toBeLessThan(controls!.y)
   } finally {
     await ctx.close()
   }

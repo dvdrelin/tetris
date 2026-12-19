@@ -55,20 +55,24 @@ test.describe('App version chip', () => {
 });
 
 test.describe('Shared control hints (C3)', () => {
-  test('the menu and the HUD list the same keys and labels', async ({ page }) => {
+  test('the help overlay lists the same keys in the menu and in the game', async ({ page }) => {
     await page.goto('http://localhost:3001');
     await page.waitForLoadState('domcontentloaded');
 
-    const menuHints = await page.locator('.controls .control-row').allTextContents();
+    // Controls live in a popup now (HelpOverlay); open it from the menu.
+    await page.locator('.help-btn').first().click();
+    const menuHints = await page.locator('.help-overlay .help-row').allTextContents();
     expect(menuHints.length).toBeGreaterThan(5);
     // The old menu promised "↑ / ↓ — Вращение / Сброс", which the input layer does not do.
     expect(menuHints.join('|')).not.toContain('Вращение / Сброс');
+    await page.locator('.help-close').click();
 
     await page.locator('.start-btn').first().click();
     await expect(page.locator('.board-canvas')).toBeVisible();
 
-    const hudHints = await page.locator('.controls-section .control-item').allTextContents();
-    // Compare key+label pairs with all whitespace removed: the menu and the HUD mark the key in a
+    await page.locator('.help-btn').first().click();
+    const hudHints = await page.locator('.help-overlay .help-row').allTextContents();
+    // Compare key+label pairs with all whitespace removed: the overlay marks the key in a
     // different inline structure, and that spacing is presentation, not content.
     const normalize = (list: string[]) => list.map((t) => t.replace(/\s+/g, ''));
     expect(normalize(hudHints)).toEqual(normalize(menuHints));

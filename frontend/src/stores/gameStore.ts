@@ -10,8 +10,8 @@ const CELL_SIZE = 24
 const BOARD_WIDTH = GAME_CONFIG.boardWidth
 const BOARD_HEIGHT = GAME_CONFIG.boardHeight
 
-// DnD art POC (design.game/09 §1): the board style is a player preference, remembered like the
-// player name (C4). Default is the classic neon style — the pack is a POC, not the new look.
+// DnD art (design.game/09 §1): the relic theme is the DEFAULT look for every screen; the neon
+// style is the alternative behind the same toggle. Remembered like the player name (C4).
 export const DND_ART_KEY = 'neon-tetris.dndArt'
 
 // Gem Match POC (design.game/09 §4): the rule is ON by default in single-player. The key is read
@@ -30,9 +30,10 @@ function loadGemMatch(): boolean {
 
 function loadDndArt(): boolean {
   try {
-    return localStorage.getItem(DND_ART_KEY) === '1'
+    // Relic is the default; only an explicit '0' switches back to neon.
+    return localStorage.getItem(DND_ART_KEY) !== '0'
   } catch {
-    return false
+    return true
   }
 }
 
