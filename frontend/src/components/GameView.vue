@@ -4,13 +4,14 @@ import { useGameStore } from '../stores/gameStore'
 import GameBoard from './GameBoard.vue'
 import HudView from './HudView.vue'
 import TouchControls from './TouchControls.vue'
+import HelpOverlay from './HelpOverlay.vue'
 import { InputController } from '@neon-tetris/shared/input/input-controller'
 import { InputAction, actionToCommand } from '@neon-tetris/shared/input/input-actions'
 
 export default defineComponent({
   name: 'GameView',
   emits: ['menu'],
-  components: { GameBoard, HudView, TouchControls },
+  components: { GameBoard, HudView, TouchControls, HelpOverlay },
   setup(_, { emit }) {
     const gameStore = useGameStore()
 
@@ -122,6 +123,7 @@ export default defineComponent({
     <GameBoard />
     <HudView />
     <TouchControls :input="input" />
+    <HelpOverlay />
   </div>
 </template>
 

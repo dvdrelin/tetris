@@ -2,12 +2,13 @@
 import { defineComponent, ref } from 'vue'
 import { useGameStore } from '../stores/gameStore'
 import { GameMode } from '@neon-tetris/shared/domain/types'
-import { CONTROL_HINTS } from '@neon-tetris/shared/config/control-hints'
 import { PLAYER_NAME_MAX } from '@neon-tetris/shared/domain/player-name'
+import HelpOverlay from './HelpOverlay.vue'
 
 export default defineComponent({
   name: 'MenuView',
   emits: ['start', 'leaderboard', 'multiplayer'],
+  components: { HelpOverlay },
   setup(_, { emit }) {
     const gameStore = useGameStore()
     const selectedMode = ref<'arcade' | 'hardcore'>('arcade')
@@ -46,7 +47,6 @@ export default defineComponent({
       nameDraft,
       commitName,
       PLAYER_NAME_MAX,
-      CONTROL_HINTS,
       APP_VERSION: __APP_VERSION__,
       startGame,
       goToLeaderboard,
@@ -123,15 +123,9 @@ export default defineComponent({
       </div>
     </section>
 
-    <!-- C: легенда клавиш живёт в своей колонке — раньше она выталкивала кнопки за нижний край. -->
-    <aside class="menu-col menu-col-right">
-      <div class="controls">
-        <div class="control-row" v-for="(hint, index) in CONTROL_HINTS" :key="index">
-          <span class="key">{{ hint.key }}</span>
-          <span class="action">{{ hint.label }}</span>
-        </div>
-      </div>
-    </aside>
+    <!-- Справка управления вынесена в всплывающий оверлей (HelpOverlay), чтобы меню не
+         перегружалось статичным списком клавиш. -->
+    <HelpOverlay />
   </div>
 </template>
 
@@ -146,10 +140,11 @@ export default defineComponent({
  */
 .menu-container {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  /* The controls column moved to the help overlay, so the menu is a single centred column. */
+  grid-template-columns: 1fr;
   grid-template-areas:
-    "head  head"
-    "left  right";
+    "head"
+    "left";
   align-items: start;
   justify-items: center;
   gap: clamp(10px, 1.8vh, 26px) clamp(14px, 2.2vw, 40px);

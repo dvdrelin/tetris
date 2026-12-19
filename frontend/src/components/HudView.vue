@@ -4,7 +4,6 @@ import { useGameStore } from '../stores/gameStore'
 import { CELL_COLORS } from '../stores/gameStore'
 import { PieceType } from '@neon-tetris/shared/domain/types'
 import { PIECE_SHAPES, PIECE_COLOR_INDEX } from '@neon-tetris/shared/domain/pieces'
-import { CONTROL_HINTS } from '@neon-tetris/shared/config/control-hints'
 import { drawPieceSprite } from '../engine/dnd-tiles'
 
 // A6: the further a queued piece is from the active one, the more transparent it is.
@@ -129,7 +128,6 @@ export default defineComponent({
       gameStore,
       formatNumber,
       handlePause,
-      CONTROL_HINTS,
       setQueueCanvas,
       setHoldCanvas,
       queueOpacity: QUEUE_OPACITY,
@@ -141,24 +139,26 @@ export default defineComponent({
 
 <template>
   <div class="hud">
-    <div class="hud-section">
-      <div class="hud-title">СЧЁТ</div>
-      <div class="hud-value" :style="{ color: gameStore.gameState.score > 10000 ? '#ff00ff' : '#00f5ff' }">
-        {{ formatNumber(gameStore.gameState.score) }}
+    <div class="stats-grid">
+      <div class="hud-section">
+        <div class="hud-title">СЧЁТ</div>
+        <div class="hud-value" :style="{ color: gameStore.gameState.score > 10000 ? '#ff00ff' : '#00f5ff' }">
+          {{ formatNumber(gameStore.gameState.score) }}
+        </div>
       </div>
-    </div>
-    <div class="hud-section">
-      <div class="hud-title">УРОВЕНЬ</div>
-      <div class="hud-value">{{ gameStore.gameState.level }}</div>
-    </div>
-    <div class="hud-section">
-      <div class="hud-title">ЛИНИИ</div>
-      <div class="hud-value">{{ gameStore.gameState.linesCleared }}</div>
-    </div>
-    <div class="hud-section">
-      <div class="hud-title">КОМБО</div>
-      <div class="hud-value" :style="{ color: gameStore.gameState.combo > 1 ? '#ffe600' : '#888' }">
-        x{{ gameStore.gameState.combo }}
+      <div class="hud-section">
+        <div class="hud-title">УРОВЕНЬ</div>
+        <div class="hud-value">{{ gameStore.gameState.level }}</div>
+      </div>
+      <div class="hud-section">
+        <div class="hud-title">ЛИНИИ</div>
+        <div class="hud-value">{{ gameStore.gameState.linesCleared }}</div>
+      </div>
+      <div class="hud-section">
+        <div class="hud-title">КОМБО</div>
+        <div class="hud-value" :style="{ color: gameStore.gameState.combo > 1 ? '#ffe600' : '#888' }">
+          x{{ gameStore.gameState.combo }}
+        </div>
       </div>
     </div>
     <div class="hud-section hold-section">
@@ -179,12 +179,6 @@ export default defineComponent({
           class="preview-canvas"
           :style="{ opacity: queueOpacity[index] ?? 0.35 }"
         ></canvas>
-      </div>
-    </div>
-    <div class="hud-section controls-section">
-      <div class="hud-title">УПРАВЛЕНИЕ</div>
-      <div class="control-item" v-for="(hint, index) in CONTROL_HINTS" :key="index">
-        <span class="key">{{ hint.key }}</span> {{ hint.label }}
       </div>
     </div>
     <div class="hud-section pause-btn-section" v-if="gameStore.gameState.isRunning && !gameStore.gameState.isGameOver">
@@ -211,6 +205,15 @@ export default defineComponent({
   border-radius: 12px;
   width: 200px;
 }
+
+/* The four numbers sit in a compact 2x2 grid instead of four tall stacked boxes. */
+.stats-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.stats-grid .hud-section { padding: 8px; }
+.stats-grid .hud-value { font-size: 20px; }
 
 .hud-section {
   padding: 12px;
